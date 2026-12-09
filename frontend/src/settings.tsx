@@ -57,6 +57,7 @@ export function Integrations() {
 }
 function IntegrationForm({ initial }: { initial: Settings }) {
   const [s, set] = useState(initial),
+    [saved, setSaved] = useState(initial),
     [checks, setChecks] = useState<Checks>({}),
     action = useAction();
   function edit(k: string, v: string | boolean) {
@@ -86,12 +87,14 @@ function IntegrationForm({ initial }: { initial: Settings }) {
       "bot_enabled",
       "escalation_enabled",
     ];
-    const result = await api<Settings>(
-      "/settings",
-      "PUT",
-      Object.fromEntries(keys.map((k) => [k, s[k]])),
+    const changes = keys.filter((key) => s[key] !== saved[key]);
+    if (!changes.length) return;
+    const result = await api<Settings>("/settings", "PATCH",
+      Object.fromEntries(changes.map((key) => [key, s[key]])),
     );
     set(result);
+    setSaved(result);
+    setChecks({});
   }
   return (
     <form
@@ -183,16 +186,15 @@ function IntegrationForm({ initial }: { initial: Settings }) {
           type="button"
           onClick={() =>
             action.run(async () => {
-              await save();
               setChecks(
                 await api<Checks>("/settings/test-connections", "POST"),
               );
-              return "Настройки сохранены, проверка завершена.";
+              return "Проверка сохранённых настроек завершена.";
             })
           }
         >
           <Radio size={16} />
-          Сохранить и проверить все подключения
+          Проверить подключения
         </button>
       </fieldset>
       <Note text={action.notice} />

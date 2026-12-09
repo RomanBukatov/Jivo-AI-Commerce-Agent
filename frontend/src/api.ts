@@ -75,6 +75,7 @@ export const toolNames: Record<string, string> = {
 export const statusNames: Record<string, string> = {
   active: "Активен",
   escalated: "Передан оператору",
+  waiting_operator: "Ожидает оператора",
   closed: "Закрыт",
 };
 export const date = (s: string) =>
@@ -92,6 +93,8 @@ export class ApiError extends Error {
     super(
       status === 401
         ? "Проверьте ключ доступа."
+        : status === 409
+          ? "Обновите страницу перед изменением статуса бота."
         : status === 422
           ? "Проверьте заполненные поля."
           : status === 424

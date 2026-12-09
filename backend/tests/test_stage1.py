@@ -15,7 +15,9 @@ from backend.app.main import create_app
 from backend.app.models import Conversation, Message, Settings, SystemLog, now
 from backend.app.services import agent_service
 from backend.app.services.agent_service import analogs_for_model, integrations
-from backend.app.services.chat_text import HANDOFF_MESSAGE, START_GREETING, sanitize_chat_text
+from backend.app.services.chat_text import (
+    ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, START_GREETING, sanitize_chat_text,
+)
 
 API = "/api/v1"
 HOST = "https://fixture.invalid"
@@ -43,6 +45,10 @@ class External:
         self.release = None
         self.crm_delivery = {"code": "cdek", "address": {"city": "Москва"}, "data": {"trackNumber": "test-track", "courierId": 8}}
         self.cdek_im_number = None
+        self.cdek_entity = None
+        self.crm_phone = "0000000000"
+        self.crm_delivery_name = "Партнёрская доставка"
+        self.invite_failures = 0
 
     async def __call__(self, req):
         self.requests.append(req)
@@ -64,10 +70,10 @@ class External:
         elif path == "/api/products/7":
             data = PRODUCT
         elif path == "/api/v5/orders":
-            data = {"orders": [{"id": 7, "number": "demo", "status": "ready", "phone": "0000000000", "items": [{"quantity": 2, "productName": "Образец"}],
+            data = {"orders": [{"id": 7, "number": "demo", "status": "ready", "phone": self.crm_phone, "items": [{"quantity": 2, "productName": "Образец"}],
                     "totalSumm": 240, "delivery": self.crm_delivery}]}
         elif path.endswith("/reference/delivery-types"):
-            data = {"deliveryTypes": {"custom": {"code": "custom", "name": "Партнёрская доставка"}}}
+            data = {"deliveryTypes": {"custom": {"code": "custom", "name": self.crm_delivery_name}}}
         elif path.endswith("/reference/statuses"):
             data = {"statuses": {"ready": {"code": "ready", "name": "Готов"}}}
         elif path.endswith("/reference/couriers"):
@@ -81,11 +87,17 @@ class External:
                 if req.url.params["im_number"] != self.cdek_im_number:
                     return httpx.Response(400)
                 data["entity"].update(cdek_number=12345, number=self.cdek_im_number)
+            if self.cdek_entity is not None:
+                data["entity"] = self.cdek_entity
         elif path == "/v2/deliverypoints":
             data = [{"location": {"city": "Город", "address": "Тестовый ПВЗ"}}]
         elif path.startswith("/bot/"):
             if req.method == "POST":
-                self.sent.append(json.loads(req.content))
+                payload = json.loads(req.content)
+                if payload["event"] == "INVITE_AGENT" and self.invite_failures:
+                    self.invite_failures -= 1
+                    return httpx.Response(503)
+                self.sent.append(payload)
             return httpx.Response(405 if req.method == "HEAD" else 200)
         else:
             raise AssertionError(path)
@@ -132,11 +144,12 @@ async def test_catalog_cache_retry_and_analogs(env):
     ext.failures = [429, 503]
     assert (await clients.cscart.search_products("DEMO-7"))[0]["price"] == "120.00"
     assert {req.url.path for req in ext.requests} == {"/api/products/"}
-    assert ext.requests[-1].url.params["pcode_from_q"] == "Y"
+    assert ext.requests[-1].url.params["pcode"] == "DEMO-7" and "q" not in ext.requests[-1].url.params
     await clients.cscart.search_products("DEMO-7")
     assert len(ext.requests) == 3
     card = await clients.cscart.get_product(7)
-    assert card["instruction"] == "Инструкция из карточки" and card["composition"] == "Компонент"
+    assert card["instruction"] == "" and card["description"] == "Инструкция из карточки"
+    assert card["composition"] == "Компонент"
     assert [p["id"] for p in await clients.cscart.get_product_analogs(7)] == [8]
     assert len([r for r in ext.requests if r.url.path == "/api/products/7"]) == 1
 
@@ -154,7 +167,7 @@ async def test_cscart_dosage_search_and_fallback(env, respond_at):
         assert all(request.url.params[key] == value for key, value in {
             "match": "all", "pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y"}.items())
         queries.append(request.url.params["q"])
-        assert request.url.params.get("pcode") == ("Y" if len(queries) == 1 else None)
+        assert "pcode" not in request.url.params
         products = [wrong_dose, unavailable, target] if len(queries) == 2 else [target]
         return httpx.Response(200, json={"products": products if len(queries) == respond_at else []})
 
@@ -171,16 +184,34 @@ async def test_cscart_cleans_bars_query_and_ranks_keyword_fallback(env):
     def upstream(request):
         queries.append((request.url.params["q"], request.url.params.get("pcode")))
         products = [
-            {**PRODUCT, "product_id": "8", "product": "Капли Барс от клещей для кошек"},
-            {**PRODUCT, "product_id": "9", "product": "Капли Барс от клещей для собак"},
+            {**PRODUCT, "product_id": "8", "product": "Капли Барс Форте от клещей для кошек"},
+            {**PRODUCT, "product_id": "9", "product": "Капли Барс Форте от клещей для собак"},
         ]
         return httpx.Response(200, json={"products": products if len(queries) > 1 else []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
         client = CSCartClient(http, clients.cscart.s)
-        result = await client.search_products("оригинальные капли Барс от клещей для собак")
-    assert queries == [("барс", "Y"), ("барс", None)]
+        result = await client.search_products("оригинальные капли Барс Форте от клещей для собак")
+    assert queries == [("барс форте", None), ("форте", None), ("барс", None)]
     assert [p["id"] for p in result] == [9, 8]
+
+
+async def test_cscart_text_and_numeric_sku_filter_disabled_products(env):
+    _, _, clients, _ = env
+    expected = [{"q": "апоквел"}, {"pcode": "3369"}]
+
+    def upstream(req):
+        assert {k: v for k, v in req.url.params.items() if k in {"q", "pcode"}} == expected.pop(0)
+        product = {**PRODUCT, "product": "Апоквел", "product_code": "3369"}
+        return httpx.Response(200, json={"products": [product,
+            {**product, "product_id": 8, "amount": "0"},
+            {**product, "product_id": 9, "status": "D"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+        client = CSCartClient(http, clients.cscart.s)
+        for query in ("апоквел", "3369"):
+            assert [(row["id"], row["in_stock"]) for row in await client.search_products(query)] == [(7, True), (8, False)]
+    assert not expected
 
 
 async def test_cscart_instruction_seo_and_analog_evidence(env):
@@ -270,6 +301,33 @@ async def test_crm_self_delivery_and_custom_reference(env):
     assert sum(r.url.path.endswith("/delivery-types") for r in ext.requests) == 1
 
 
+async def test_crm_cdek_reference_name_and_double_phone(env):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "custom", "data": {"trackNumber": "demo"}}
+    ext.crm_delivery_name = "  СДЭК  "
+    ext.crm_phone = "8 (900) 000-00-00 ? +7 (901) 000-00-00"
+    for phone in ("89000000000", "89010000000"):
+        order, = await clients.retailcrm.find_orders(phone=phone)
+        assert order["delivery_category"] == "cdek" and order["delivery_type"] == "СДЭК"
+        assert order["tracking_url"].endswith("order_id=demo")
+    assert await clients.retailcrm.find_orders(phone="89020000000") == []
+
+
+async def test_cdek_list_uses_latest_active_invoice(env):
+    _, ext, clients, _ = env
+    ext.cdek_im_number = "demo"
+    cancelled = {"number": "demo", "cdek_number": 11, "statuses": [
+        {"code": "CANCELLED", "date_time": "2026-04-04"}]}
+    active = {"number": "demo", "cdek_number": 12, "statuses": [
+        {"code": "CREATED", "date_time": "2026-04-01"}, {"name": "В пути", "date_time": "2026-04-02"}]}
+    ext.cdek_entity = [cancelled, active]
+    tracking = await clients.cdek.get_order_by_im_number("demo")
+    assert tracking["cdek_number"] == "12" and tracking["status"] == "В пути"
+    older = {**active, "cdek_number": 10, "statuses": [{"date_time": "2026-03-31"}]}
+    ext.cdek_entity = [active, cancelled, older]
+    assert (await clients.cdek.get_order_by_im_number("demo"))["cdek_number"] == "12"
+
+
 async def test_cdek_refresh_and_point(env):
     _, ext, clients, _ = env
     await clients.cdek.check_connection()
@@ -332,6 +390,13 @@ async def test_crm_enrichment_in_playground(env):
     assert transcript["messages"][-1]["tool_calls_json"] == res["tool_calls"]
 
 
+async def test_crm_base_status_survives_malformed_cdek_response(env):
+    _, ext, clients, _ = env
+    ext.cdek_entity = {"delivery_point": "DEMO", "to_location": "invalid location"}
+    order, = await agent_service.execute(clients, "get_order_status", {"order_number": "demo"}, clients.retailcrm.s)
+    assert order["status"] == "Готов" and order["tracking"] == {"error": "tracking_unavailable"}
+
+
 @pytest.mark.parametrize("im_number,attempts", [("demo", ["demo"]), ("7", ["demo", "7"])])
 async def test_cdek_tracking_fallback_by_order_number_in_playground(env, im_number, attempts):
     api, ext, _, _ = env
@@ -381,6 +446,56 @@ async def test_webhook_duplicates_and_transfer(env):
     assert [(log["details"]["jivo_event"], log["details"]["status"]) for log in logs] == [
         ("INVITE_AGENT", 200), ("BOT_MESSAGE", 200)]
     assert all(log["details"]["message_id"] == history[1]["id"] for log in logs)
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_jivo_attachment_with_null_text(env, paused):
+    api, ext, _, app = env
+    await provider(api)
+    if paused:
+        await api.patch(API + "/settings", json={"bot_enabled": False})
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    payload = {**event("CLIENT_MESSAGE"), "message": {"type": "PHOTO", "text": None}}
+    assert (await api.post(url, json=payload)).status_code == 200
+    expected = ["INVITE_AGENT"] if paused else ["BOT_MESSAGE", "INVITE_AGENT"]
+    await wait_until(lambda: len(ext.sent) == len(expected) and not app.state.background_tasks)
+    assert [message["event"] for message in ext.sent] == expected
+    if not paused:
+        assert ext.sent[0]["message"]["text"] == ATTACHMENT_MESSAGE
+    assert all(req.url.path.startswith("/bot/") for req in ext.requests)
+
+
+async def test_jivo_agent_unavailable_notifies_and_waits(env):
+    api, ext, _, app = env
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    await api.patch(API + "/settings", json={"bot_enabled": False})
+    await api.post(url, json=event("CLIENT_MESSAGE"))
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    payload = event("AGENT_UNAVAILABLE", "unavailable")
+    assert (await api.post(url, json=payload)).status_code == 200
+    assert (await api.post(url, json=payload)).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 3 and not app.state.background_tasks)
+    assert ext.sent[-1]["message"]["text"] == OPERATOR_UNAVAILABLE_MESSAGE
+    conv, = (await api.get(API + "/conversations")).json()
+    assert conv["status"] == "waiting_operator" and not conv["handed_off"]
+    assert (await api.get(API + "/logs?event=jivo.agent_unavailable")).json()
+
+
+async def test_jivo_invite_failure_leaves_chat_eligible_for_retry(env):
+    api, ext, _, app = env
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    ext.invite_failures = 3
+    photo = {**event("CLIENT_MESSAGE"), "message": {"type": "PHOTO", "text": None}}
+    assert (await api.post(url, json=photo)).status_code == 200
+    await wait_until(lambda: ext.invite_failures == 0 and not app.state.background_tasks)
+    conv, = (await api.get(API + "/conversations")).json()
+    assert conv["status"] == "waiting_operator" and not conv["handed_off"]
+    failed, = (await api.get(API + "/logs?event=jivo.delivery_failed")).json()
+    assert failed["details"]["jivo_event"] == "INVITE_AGENT" and failed["details"]["status"] == 503
+    assert (await api.post(url, json=event("CLIENT_MESSAGE", "next"))).status_code == 200
+    await wait_until(lambda: ext.sent[-1]["event"] == "INVITE_AGENT" and not app.state.background_tasks)
+    conv, = (await api.get(API + "/conversations")).json()
+    assert conv["status"] == "escalated" and conv["handed_off"]
 
 
 @pytest.mark.parametrize("escalation,endpoint", [(True, HOST + "/bot/channel"), (False, HOST + "/bot/channel"), (True, "")])
@@ -448,6 +563,24 @@ async def test_admin_roundtrip_and_checks(env):
     await provider(api)
     ext.llm = [call("search_catalog", query="Образец"), reply("Образец в наличии")]
     assert (await playground(api))["reply"] == "Образец в наличии"
+
+
+async def test_settings_stale_form_and_integration_host_change(env):
+    api, _, _, _ = env
+    initial = (await api.get(API + "/settings")).json()
+    await api.patch(API + "/settings", json={"bot_enabled": False})
+    legacy = {key: initial[key] for key in (
+        "bot_enabled", "jivo_endpoint_url", "cscart_url", "retailcrm_url", "cdek_url", "escalation_enabled",
+    )}
+    assert (await api.put(API + "/settings", json=legacy)).status_code == 409
+    result = await api.patch(API + "/settings", json={"cscart_url": "https://new-shop.invalid",
+        "cscart_api_key": "****masked", "retailcrm_api_key": "****another"})
+    assert result.status_code == 200
+    assert result.json()["cscart_api_key"] == "" and result.json()["retailcrm_api_key"] == "********"
+    result = await api.patch(API + "/settings", json={"retailcrm_url": "https://new-crm.invalid",
+        "retailcrm_api_key": token_urlsafe()})
+    assert result.status_code == 200 and result.json()["retailcrm_api_key"] == "********"
+    assert result.json()["bot_enabled"] is False
 
 
 async def test_production_closed_and_retention(tmp_path):
@@ -690,6 +823,8 @@ def test_sanitize_chat_text():
     assert sanitize_chat_text(text) == cleaned
     assert sanitize_chat_text(cleaned) == cleaned
     assert sanitize_chat_text("[https://shop.invalid/a](https://shop.invalid/a)") == "https://shop.invalid/a"
+    url = "https://petdog.ru/a__b__c"
+    assert sanitize_chat_text(f"**Товар**\n\n\n{url}\n`{url}`") == f"Товар\n\n{url}\n{url}"
 
 
 async def test_start_greeting_without_llm_and_playground_cleanup(env):

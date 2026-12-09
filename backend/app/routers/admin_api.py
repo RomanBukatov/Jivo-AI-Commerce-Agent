@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack
 from time import monotonic
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -13,7 +14,7 @@ from ..config import DEFAULT_PROMPT
 from ..database import session
 from ..models import Conversation, Message, Provider, Settings, SystemLog, now
 from ..schemas import Playground, ProviderInput, SettingsInput
-from ..security import MASK, SECRETS, admin, record
+from ..security import SECRETS, admin, record
 from ..services.agent_service import handle_user_message, integrations
 from ..services.llm_router import LLMRouter, ProvidersUnavailable
 
@@ -37,12 +38,24 @@ async def default_prompt():
 
 
 @router.put("/settings")
-async def save_settings(body: SettingsInput, db=Depends(session)):
+@router.patch("/settings")
+async def save_settings(body: SettingsInput, request: Request, db=Depends(session)):
     row = await db.get(Settings, 1)
     changes = body.model_dump(exclude_unset=True)
+    # Older integration forms submit their entire snapshot even when checking connections.
+    legacy_fields = {"jivo_endpoint_url", "cscart_url", "retailcrm_url", "cdek_url", "escalation_enabled"}
+    if request.method == "PUT" and legacy_fields <= changes.keys():
+        if changes.get("bot_enabled", row.bot_enabled) != row.bot_enabled:
+            raise HTTPException(409, "Обновите страницу перед изменением статуса бота.")
+        changes.pop("bot_enabled", None)
+    changes = {key: value for key, value in changes.items() if key not in SECRETS or not value.startswith("****")}
+    for url_field, key_field in (("cscart_url", "cscart_api_key"), ("retailcrm_url", "retailcrm_api_key")):
+        if url_field in changes and key_field not in changes:
+            old, new = urlsplit(getattr(row, url_field)), urlsplit(changes[url_field])
+            if (old.hostname, old.port or 443) != (new.hostname, new.port or 443):
+                changes[key_field] = ""
     for key, value in changes.items():
-        if key not in SECRETS or value != MASK:
-            setattr(row, key, value)
+        setattr(row, key, value)
     audit(db, "settings.updated", fields=list(changes))
     await db.commit()
     return record(row)
@@ -87,7 +100,7 @@ async def save_providers(body: list[ProviderInput], db=Depends(session)):
         else:
             raise HTTPException(422, "Unknown or repeated provider ID")
         for key, value in item.model_dump(exclude={"id"}).items():
-            if key == "api_key" and (value == MASK or (item.id and key not in item.model_fields_set)):
+            if key == "api_key" and (value.startswith("****") or (item.id and key not in item.model_fields_set)):
                 if not item.id:
                     raise HTTPException(422, "Missing provider key")
                 continue

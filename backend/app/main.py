@@ -39,6 +39,7 @@ def create_app(config=None, transport=None):
         app.state.wake = asyncio.Event()
         app.state.background_tasks = set()
         app.state.chat_locks = {}
+        app.state.jivo_llm_slots = asyncio.Semaphore(8)
         app.state.playground_locks = [asyncio.Lock() for _ in range(64)]
         access = logging.getLogger("uvicorn.access")
         redaction = WebhookAccessFilter()
@@ -67,7 +68,7 @@ def create_app(config=None, transport=None):
                   openapi_url=None if production else "/openapi.json")
     if not production:
         app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-                           allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+                           allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 
     @app.get("/health")
     async def health(request: Request):

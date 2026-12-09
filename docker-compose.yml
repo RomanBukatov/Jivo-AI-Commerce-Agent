@@ -10,6 +10,7 @@ x-common: &common
 services:
   backend:
     <<: *common
+    restart: unless-stopped
     build: ./backend
     mem_limit: 512m
     environment:
@@ -24,6 +25,7 @@ services:
       - jivo_ai_data:/app/data
   frontend:
     <<: *common
+    restart: unless-stopped
     build: ./frontend
     mem_limit: 128m
     ports:

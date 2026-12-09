@@ -41,6 +41,8 @@ TOOL_GUIDANCE = (
     "сообщи, что по карточке подлинность подтвердить нельзя. Отсутствие подтверждения подлинности само по себе "
     "не повод для вызова transfer_to_operator, когда можно сообщить подтверждённое наличие. "
     "При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
+    "Называй инструкцией только содержимое поля instruction. Если оно пустое, скажи, что инструкция недоступна. "
+    "Поле description содержит описание карточки товара. "
     "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
     "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
     "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
@@ -80,16 +82,17 @@ async def execute(clients, name, args, settings):
                             if tracking:
                                 order.update(track_number=tracking["cdek_number"], tracking_url=tracking["tracking_url"])
                                 break
-                except UpstreamError:
-                    tracking = {"error": "tracking_unavailable"}
-                order["tracking"] = {key: value for key, value in tracking.items()
-                                     if key in {"error", "status", "delivery_point", "city", "planned_delivery_date"}}
-                if "history" in tracking:
-                    order["tracking"]["history"] = [{k: entry[k] for k in ("name", "date_time") if k in entry}
-                                                    for entry in tracking["history"]]
-                if tracking and "error" not in tracking:
-                    order["cdek_tracking"] = {key: tracking[key] for key in (
-                        "status", "delivery_point", "city", "planned_delivery_date")}
+                    details = {key: tracking[key] for key in ("status", "delivery_point", "city", "planned_delivery_date")
+                               if key in tracking}
+                    order["tracking"] = details.copy()
+                    if "history" in tracking:
+                        order["tracking"]["history"] = [{k: entry[k] for k in ("name", "date_time") if k in entry}
+                                                        for entry in tracking["history"]]
+                    if details:
+                        order["cdek_tracking"] = details
+                except Exception as exc:
+                    logger.warning("CDEK enrichment failed: %s", type(exc).__name__)
+                    order["tracking"] = {"error": "tracking_unavailable"}
         return orders
     if name == "transfer_to_operator":
         return {"transferred": settings.escalation_enabled}
@@ -152,7 +155,7 @@ async def recent_client_history(db, conv):
         Conversation.source == "jivo", Conversation.client_id == conv.client_id,
         Conversation.created_at < conv.created_at, Message.created_at < conv.created_at,
         Message.created_at >= now() - timedelta(hours=2), Message.role.in_(("user", "assistant")),
-        ~Message.pending,
+        ~Message.pending, Message.content != "",
     ).order_by(Message.created_at.desc(), Message.id.desc()).limit(4))
     return [{"role": row.role, "content": row.content} for row in reversed(rows.all())
             if row.role != "user" or not is_start_command(row.content)]
@@ -237,7 +240,7 @@ async def handle_user_message(app, db, user, batch=None):
         text, provider, model, trace, escalated = await generate_reply(app, db, conv, users, settings)
     # Acquire the write slot conditionally so that a human joining during generation wins.
     changes = {"updated_at": now()}
-    if escalated:
+    if escalated and not is_jivo:
         changes.update(status="escalated", handed_off=True)
     claim = update(Conversation).where(Conversation.id == conv.id, Conversation.status == "active")
     if is_jivo:

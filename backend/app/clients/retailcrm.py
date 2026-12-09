@@ -15,6 +15,25 @@ DELIVERY_TYPES = {
     "post": ("russian_post", "Почта России"),
     "courier": ("courier", "Курьерская доставка"),
 }
+DELIVERY_NAMES = (
+    (r"\b(?:сдэк|cdek|sdek)\b", "cdek"),
+    (r"\bсамовывоз\w*\b", "self-delivery"),
+    (r"\bпочта\b", "russian-post"),
+    (r"\bкурьер\w*\b", "courier"),
+)
+
+
+def classify_delivery(method, delivery, reference, data):
+    codes = (delivery.get("integrationCode"), reference.get("integrationCode"), data.get("deliveryService"), method)
+    known = [DELIVERY_TYPES[code] for raw in codes if (code := str(raw).strip().casefold()) in DELIVERY_TYPES]
+    if DELIVERY_TYPES["cdek"] in known:
+        return DELIVERY_TYPES["cdek"]
+    name = reference.get("name") or delivery.get("name") or "Способ доставки не указан"
+    normalized = " ".join(name.casefold().split())
+    for pattern, code in DELIVERY_NAMES:
+        if re.search(pattern, normalized):
+            return DELIVERY_TYPES[code]
+    return known[0] if known else ("other", name)
 
 
 def normalize_phone(value):
@@ -64,17 +83,14 @@ class RetailCRMClient(Client):
         for order in orders:
             if order_number and str(order.get("number")) != order_number:
                 continue
-            if digits and digits not in {normalize_phone(order.get(k)) for k in ("phone", "additionalPhone")}:
+            if digits and digits not in {normalize_phone(part) for key in ("phone", "additionalPhone")
+                                         for part in re.split(r"[,;/?|\n]+", order.get(key) or "")}:
                 continue
             delivery = order.get("delivery") or {}
             data = delivery.get("data") or {}
             method = delivery.get("code") or ""
             reference = types.get(method, {})
-            category, kind = "other", reference.get("name") or delivery.get("name") or "Способ доставки не указан"
-            for code in (method, delivery.get("integrationCode"), reference.get("integrationCode"), data.get("deliveryService")):
-                if str(code).strip().casefold() in DELIVERY_TYPES:
-                    category, kind = DELIVERY_TYPES[str(code).strip().casefold()]
-                    break
+            category, kind = classify_delivery(method, delivery, reference, data)
             track = data.get("trackNumber") or data.get("track_number")
             link = None
             if track and category == "cdek":

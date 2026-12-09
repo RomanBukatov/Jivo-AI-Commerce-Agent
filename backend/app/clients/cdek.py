@@ -9,6 +9,27 @@ def tracking_url(cdek_number):
     return "https://www.cdek.ru/ru/tracking?order_id=" + quote(str(cdek_number), safe="")
 
 
+def latest_order(entity, *, im_number=None):
+    rows = entity if isinstance(entity, list) else [entity]
+    candidates = []
+    for index, order in enumerate(rows):
+        if not isinstance(order, dict) or not order:
+            continue
+        if im_number is not None and (not order.get("cdek_number") or
+                (order.get("number") is not None and str(order["number"]) != im_number)):
+            continue
+        history = sorted((status for status in order.get("statuses") or [] if isinstance(status, dict)),
+                         key=lambda status: status.get("date_time") or "", reverse=True)
+        current = history[0] if history else {}
+        code = str(current.get("code") or "").upper()
+        name = str(current.get("name") or "").casefold()
+        if code in {"CANCELLED", "CANCELED", "INVALID", "INVALID_ORDER"} or "отмен" in name:
+            continue
+        date = order.get("date_created") or current.get("date_time") or ""
+        candidates.append((date, index, order, history))
+    return max(candidates, default=(None, None, {}, []))[2:]
+
+
 class CDEKClient(Client):
     def __init__(self, http, settings):
         super().__init__(http, settings)
@@ -46,8 +67,8 @@ class CDEKClient(Client):
 
     async def get_order_tracking(self, cdek_number: str):
         payload = await self._get("/orders", {"cdek_number": cdek_number})
-        order = payload.get("entity")
-        return await self._tracking_details(order) if order else {}
+        order, history = latest_order(payload.get("entity"))
+        return await self._tracking_details(order, history) if order else {}
 
     async def get_order_by_im_number(self, im_number: str):
         if not im_number.strip():
@@ -58,15 +79,14 @@ class CDEKClient(Client):
             if exc.status in (400, 404):
                 return {}
             raise
-        order = payload.get("entity") or {}
+        order, history = latest_order(payload.get("entity"), im_number=im_number)
         cdek_number = order.get("cdek_number")
-        if not cdek_number or (order.get("number") is not None and str(order["number"]) != im_number):
+        if not cdek_number:
             return {}
         return {"cdek_number": str(cdek_number), "tracking_url": tracking_url(cdek_number),
-                **await self._tracking_details(order)}
+                **await self._tracking_details(order, history)}
 
-    async def _tracking_details(self, order):
-        history = sorted(order.get("statuses") or [], key=lambda s: s.get("date_time", ""), reverse=True)
+    async def _tracking_details(self, order, history):
         location = order.get("to_location") or {}
         point = order.get("delivery_point")
         if point:

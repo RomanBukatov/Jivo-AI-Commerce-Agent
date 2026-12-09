@@ -34,6 +34,7 @@ def clean(value):
 
 
 SEARCH_WORD = re.compile(r"\d+(?:\.\d+)+|[^\W_]+(?:[-_/][^\W_]+)*")
+SKU = re.compile(r"(?=[A-Za-z0-9_/-]*[0-9_/-])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*")
 SEARCH_NOISE = {"мг", "мл", "таб", "таблетки", "таблеток", "шт", "уп", "упаковка"}
 QUERY_STOP_WORDS = SEARCH_NOISE | set(
     "оригинал оригинальный оригинальная оригинальное оригинальные подделка подделки капли от для "
@@ -116,9 +117,10 @@ class CSCartClient(Client):
                 url = storefront_url
         return {"id": pid, "code": p.get("product_code"), "name": clean(p.get("product")),
                 "price": p.get("price"), "amount": p.get("amount"), "status": p.get("status"),
-                "url": url}
+                "in_stock": available(p), "url": url}
 
     async def search_products(self, query: str, limit: int = 8):
+        sku = query.strip() if SKU.fullmatch(query.strip()) else None
         original = search_words(query.casefold())
         significant = [word for word in original if word not in QUERY_STOP_WORDS]
         if not significant or limit <= 0:
@@ -132,27 +134,36 @@ class CSCartClient(Client):
 
         def rank(product):
             matched = len(set(original) & product_words(product))
-            return -matched, not available(product), str(product["code"] or "").casefold() != reduced
+            return -matched, not product["in_stock"], str(product["code"] or "").casefold() != reduced
 
         async def fetch():
-            common = {"pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y", "match": "all", "status": "A",
-                      "get_frontend_urls": "Y"}
-            data = await self._get("products/", q=reduced, pcode="Y", items_per_page=max(50, limit), **common)
-            products = [self.summary(p) for p in data["products"]]
+            common = {"status": "A", "get_frontend_urls": "Y", "items_per_page": max(50, limit)}
+
+            async def lookup(**filters):
+                data = await self._get("products/", **common, **filters)
+                return [self.summary(p) for p in data["products"] if p.get("status") == "A"]
+
+            if sku:
+                products = await lookup(pcode=sku)
+                exact = [p for p in products if str(p["code"] or "").casefold() == sku.casefold()]
+                if exact:
+                    return sorted(exact, key=rank)[:limit]
+
+            text_filters = {"pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y", "match": "all"}
+            products = await lookup(q=reduced, **text_filters)
             products = [p for p in products if numeric <= product_words(p)]
             if products:
                 return sorted(products, key=rank)[:limit]
 
-            # pcode may be a literal SKU filter, so leave it out of the keyword fallback.
             candidates = {}
             for keyword in (keywords or significant)[:4]:
-                data = await self._get("products/", q=keyword, items_per_page=max(50, limit), **common)
-                for raw in data["products"]:
-                    product = self.summary(raw)
+                if keyword == reduced:
+                    continue
+                for product in await lookup(q=keyword, **text_filters):
                     if numeric | {keyword} <= product_words(product):
                         candidates[product["id"]] = product
             return sorted(candidates.values(), key=rank)[:limit]
-        return await self.cached(("search", tuple(original), limit), fetch)
+        return await self.cached(("search", tuple(original), sku, limit), fetch)
 
     async def get_product(self, product_id: int):
         async def fetch():
@@ -174,7 +185,7 @@ class CSCartClient(Client):
                                 in {"active_ingredient", "composition"} and f["value"]), "")
             description = clean(p.get("full_description"))
             return {**self.summary(p), "description": description,
-                    "instruction": clean(p.get("instruction")) or description,
+                    "instruction": clean(p.get("instruction")),
                     "composition": clean(p.get("composition")) or composition, "product_features": features,
                     "categories": p.get("category_ids") or ([p["main_category"]] if p.get("main_category") else []),
                     "related_ids": related_ids(p)}
@@ -236,4 +247,4 @@ class CSCartClient(Client):
 
     @staticmethod
     def summary_from_card(item):
-        return {key: item[key] for key in ("id", "code", "name", "price", "amount", "status", "url")}
+        return {key: item[key] for key in ("id", "code", "name", "price", "amount", "status", "in_stock", "url")}

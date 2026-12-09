@@ -13,7 +13,7 @@ def utc_timestamp(value: datetime):
 def https_url(value):
     if value:
         url = urlsplit(value)
-        if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+        if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment or url.port == 0:
             raise ValueError("Expected an HTTPS API base URL")
     return value.rstrip("/")
 

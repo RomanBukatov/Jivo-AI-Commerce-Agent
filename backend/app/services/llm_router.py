@@ -64,7 +64,11 @@ class LLMRouter:
                     body["tools"] = [{"type": "function", "function": t} for t in tools]
             status = 0
             try:
-                response = await self.http.post(p.base_url.rstrip("/") + path, headers=headers, json=body, timeout=p.timeout_seconds)
+                url = p.base_url.rstrip("/") + path
+                response = await self.http.post(url, headers=headers, json=body, timeout=p.timeout_seconds)
+                if response.status_code == 400 and p.provider_type in {"anthropic", "openai"} and "temperature" in response.text.casefold():
+                    body.pop("temperature")
+                    response = await self.http.post(url, headers=headers, json=body, timeout=p.timeout_seconds)
                 status = response.status_code
                 response.raise_for_status()
                 data = response.json()

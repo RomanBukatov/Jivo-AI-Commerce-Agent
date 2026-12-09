@@ -15,10 +15,10 @@ from .llm_router import LLMRouter, ProvidersUnavailable
 
 
 TOOLS = {
-    "search_catalog": (schemas.Catalog, "Поиск товаров по названию или артикулу."),
+    "search_catalog": (schemas.Catalog, "Поиск товаров по названию или артикулу. Если поиск с дозировкой пуст, повтори только по названию и проверь дозировку в найденных карточках."),
     "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки товара."),
-    "find_product_analogs": (schemas.Product, "Связанные товары в наличии. Общая категория не доказывает медицинскую взаимозаменяемость."),
-    "get_order_status": (schemas.Order, "Найти заказ по номеру или телефону, проверить доставку и курьера."),
+    "find_product_analogs": (schemas.Product, "Товары в наличии с основанием подбора match_basis. same_product_variant — другая фасовка или дозировка того же товара. category, indication и related не подтверждают взаимозаменяемость. Сообщи, если подтверждённых аналогов нет."),
+    "get_order_status": (schemas.Order, "Найти заказ по номеру или телефону, проверить доставку и курьера. Для СДЭК сообщи статус из cdek_tracking и tracking_url, если они есть."),
     "track_cdek": (schemas.Track, "Статус отправления СДЭК по трек-номеру."),
     "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных."),
 }
@@ -44,13 +44,27 @@ async def execute(clients, name, args, settings):
     if name == "get_order_status":
         orders = await clients.retailcrm.find_orders(**args, site=settings.retailcrm_site)
         for order in orders:
+            internal_id = order.pop("id", None)
             if order["courier"] and (order["city"] or "").casefold() != "москва":
                 order["courier"].pop("phone", None)
-            if order["delivery_type"] == "СДЭК" and order["track_number"]:
+            if order["delivery_type"] == "СДЭК":
                 try:
-                    order["tracking"] = await clients.cdek.get_order_tracking(str(order["track_number"]))
+                    if order["track_number"]:
+                        tracking = await clients.cdek.get_order_tracking(str(order["track_number"]))
+                    else:
+                        tracking = {}
+                        identifiers = dict.fromkeys(str(value) for value in (order["number"], internal_id) if value is not None)
+                        for im_number in identifiers:
+                            tracking = await clients.cdek.get_order_by_im_number(im_number)
+                            if tracking:
+                                order.update(track_number=tracking["cdek_number"], tracking_url=tracking["tracking_url"])
+                                break
                 except UpstreamError:
-                    order["tracking"] = {"error": "tracking_unavailable"}
+                    tracking = {"error": "tracking_unavailable"}
+                order["tracking"] = tracking
+                if tracking and "error" not in tracking:
+                    order["cdek_tracking"] = {key: tracking[key] for key in (
+                        "status", "delivery_point", "city", "address", "planned_delivery_date")}
         return orders
     if name == "transfer_to_operator":
         return {"transferred": settings.escalation_enabled}

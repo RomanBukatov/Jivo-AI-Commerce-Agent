@@ -38,6 +38,8 @@ class External:
         self.failures = []
         self.waiting = None
         self.release = None
+        self.crm_delivery = {"code": "cdek", "address": {"city": "Москва"}, "data": {"trackNumber": "test-track", "courierId": 8}}
+        self.cdek_im_number = None
 
     async def __call__(self, req):
         self.requests.append(req)
@@ -51,14 +53,16 @@ class External:
             answer = self.llm.pop(0)
             if isinstance(answer, int):
                 return httpx.Response(answer)
+            if isinstance(answer, httpx.Response):
+                return answer
             data = answer
         elif path == "/api/products/":
             data = {"products": [PRODUCT, {**PRODUCT, "product_id": "8"}]}
         elif path == "/api/products/7":
             data = PRODUCT
         elif path == "/api/v5/orders":
-            data = {"orders": [{"number": "demo", "status": "ready", "phone": "0000000000", "items": [{"quantity": 2, "productName": "Образец"}],
-                    "delivery": {"code": "cdek", "address": {"city": "Москва"}, "data": {"trackNumber": "test-track", "courierId": 8}}}]}
+            data = {"orders": [{"id": 7, "number": "demo", "status": "ready", "phone": "0000000000", "items": [{"quantity": 2, "productName": "Образец"}],
+                    "delivery": self.crm_delivery}]}
         elif path.endswith("/reference/statuses"):
             data = {"statuses": {"ready": {"code": "ready", "name": "Готов"}}}
         elif path.endswith("/reference/couriers"):
@@ -68,6 +72,10 @@ class External:
         elif path == "/v2/orders":
             data = {"entity": {"statuses": [{"name": "В пути", "date_time": "2026-01-01"}],
                                "delivery_point": "DEMO", "planned_delivery_date": "2026-01-02"}}
+            if "im_number" in req.url.params:
+                if req.url.params["im_number"] != self.cdek_im_number:
+                    return httpx.Response(400)
+                data["entity"].update(cdek_number=12345, number=self.cdek_im_number)
         elif path == "/v2/deliverypoints":
             data = [{"location": {"city": "Город", "address": "Тестовый ПВЗ"}}]
         elif path.startswith("/bot/"):
@@ -126,6 +134,59 @@ async def test_catalog_cache_retry_and_analogs(env):
     assert card["instruction"] == "Инструкция из карточки" and card["composition"] == "Компонент"
     assert [p["id"] for p in await clients.cscart.get_product_analogs(7)] == [8]
     assert len([r for r in ext.requests if r.url.path == "/api/products/7"]) == 1
+
+
+@pytest.mark.parametrize("respond_at", [1, 2, 3])
+async def test_cscart_dosage_search_and_fallback(env, respond_at):
+    _, _, clients, _ = env
+    queries = []
+    target = {**PRODUCT, "product_id": "10", "product": "Апоквел 5.4 мг 20 таблеток"}
+    wrong_dose = {**target, "product_id": "11", "product": "Апоквел 16 мг 20 таблеток"}
+    unavailable = {**target, "product_id": "12", "amount": "0"}
+
+    def upstream(request):
+        assert request.url.path == "/api/products/"
+        assert all(request.url.params[key] == value for key, value in {
+            "match": "all", "pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y"}.items())
+        queries.append(request.url.params["q"])
+        assert request.url.params.get("pcode") == ("Y" if len(queries) < 3 else None)
+        products = [wrong_dose, unavailable, target] if len(queries) == 3 else [target]
+        return httpx.Response(200, json={"products": products if len(queries) == respond_at else []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+        client = CSCartClient(http, clients.cscart.s)
+        assert [p["id"] for p in await client.search_products("Апоквел 5,4 мг", limit=1)] == [10]
+    assert queries == ["Апоквел 5.4 мг", "Апоквел 5.4", "Апоквел"][:respond_at]
+
+
+async def test_cscart_instruction_seo_and_analog_evidence(env):
+    _, _, clients, _ = env
+    active = {"description": "Действующее вещество", "value": "<b>Компонент</b>", "variant_id": "3"}
+    original = {**PRODUCT, "product": "Пример таблетки 5.4 мг", "seo_name": "primer-5-4",
+                "instruction": "<p>Официальная инструкция.</p><script>скрипт</script>",
+                "product_features": {"20": active}, "similar_product_ids": []}
+    variant = {**original, "product_id": "8", "product": "Пример таблетки 16 мг"}
+    analog = {**original, "product_id": "9", "product": "Другой препарат 5.4 мг"}
+    similar_category = {**original, "product_id": "10", "product": "Категория 1 мг", "product_features": {}}
+    sold_out = {**analog, "product_id": "11", "amount": "0"}
+    cards = {p["product_id"]: p for p in (original, variant, analog, similar_category, sold_out)}
+
+    def upstream(request):
+        if request.url.path == "/api/products/":
+            rows = [original, variant, analog, similar_category, sold_out]
+            return httpx.Response(200, json={"products": rows})
+        return httpx.Response(200, json=cards[request.url.path.rsplit("/", 1)[-1]])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+        client = CSCartClient(http, clients.cscart.s)
+        card = await client.get_product(7)
+        assert card["description"] == "Инструкция из карточки"
+        assert card["instruction"] == "Официальная инструкция."
+        assert card["composition"] == "Компонент"
+        assert card["url"] == HOST + "/primer-5-4/"
+        analogs = await client.get_product_analogs(7)
+        assert [(p["id"], p["match_basis"]) for p in analogs] == [
+            (9, "active_ingredient"), (10, "category"), (8, "same_product_variant")]
 
 
 @pytest.mark.parametrize("destination", ["/api/products/7/", "https://other.invalid/api/products/7/", "http://fixture.invalid/api/products/7/"])
@@ -225,6 +286,23 @@ async def test_crm_enrichment_in_playground(env):
     assert order["courier"]["phone"]
     transcript = (await api.get(API + f"/conversations/{res['conversation_id']}")).json()
     assert transcript["messages"][-1]["tool_calls_json"] == res["tool_calls"]
+
+
+@pytest.mark.parametrize("im_number,attempts", [("demo", ["demo"]), ("7", ["demo", "7"])])
+async def test_cdek_tracking_fallback_by_order_number_in_playground(env, im_number, attempts):
+    api, ext, _, _ = env
+    ext.crm_delivery = {"code": "store-delivery", "integrationCode": "sdek", "data": {}}
+    ext.cdek_im_number = im_number
+    await provider(api)
+    ext.llm = [call("get_order_status", order_number="demo"), reply("В пути")]
+    response = await playground(api, "Где заказ demo?")
+    order = response["tool_calls"][0]["result"][0]
+    assert order["track_number"] == "12345"
+    assert order["tracking_url"] == "https://www.cdek.ru/ru/tracking?order_id=12345"
+    assert order["tracking"]["history"][0]["name"] == "В пути"
+    assert order["cdek_tracking"] == {"status": "В пути", "delivery_point": "DEMO", "city": "Город",
+                                      "address": "Тестовый ПВЗ", "planned_delivery_date": "2026-01-02"}
+    assert [req.url.params["im_number"] for req in ext.requests if req.url.path == "/v2/orders"] == attempts
 
 
 def event(kind, mid="event-1"):
@@ -359,6 +437,22 @@ async def test_invalid_completion_fails_over(env):
     result = await playground(api)
     assert result["tool_calls"][0]["result"]["status"] == "В пути"
     assert result["reply"] == "В пути"
+
+
+@pytest.mark.parametrize("kind", ["openai", "anthropic"])
+async def test_provider_retries_same_model_without_temperature(env, kind):
+    api, ext, _, _ = env
+    rows = await provider(api, (kind, "glm"))
+    success = {"content": [{"type": "text", "text": "OK"}]} if kind == "anthropic" else reply("OK")
+    ext.llm = [httpx.Response(400, json={"error": {"message": "Unsupported parameter: temperature"}}), success]
+    assert (await api.post(API + f"/providers/{rows[0]['id']}/test")).json() == {"ok": True}
+    first, second = ext.requests
+    body = json.loads(first.content)
+    assert body.pop("temperature") == 0
+    assert json.loads(second.content) == body
+    assert first.url == second.url
+    auth_header = "x-api-key" if kind == "anthropic" else "authorization"
+    assert first.headers[auth_header] == second.headers[auth_header]
 
 
 async def test_iteration_limit_and_escalation_switch(env):

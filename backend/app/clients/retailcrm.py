@@ -2,6 +2,7 @@ import re
 from urllib.parse import quote
 
 from .base import Client, values
+from .cdek import tracking_url
 
 
 def normalize_phone(value):
@@ -50,13 +51,14 @@ class RetailCRMClient(Client):
             delivery = order.get("delivery") or {}
             data = delivery.get("data") or {}
             method = delivery.get("code") or ""
-            carrier = (method + " " + str(data.get("deliveryService", ""))).lower()
+            carrier = " ".join(str(part or "") for part in (method, delivery.get("name"), delivery.get("integrationCode"),
+                                                               data.get("deliveryService"))).casefold()
             track = data.get("trackNumber") or data.get("track_number")
             kind, link = "Курьер", None
             if any(x in carrier for x in ("сдэк", "cdek", "sdek")):
                 kind = "СДЭК"
                 if track:
-                    link = "https://www.cdek.ru/ru/tracking?order_id=" + quote(str(track), safe="")
+                    link = tracking_url(track)
             elif any(x in carrier for x in ("почт", "post", "pochta")):
                 kind = "Почта"
                 if track:
@@ -71,7 +73,7 @@ class RetailCRMClient(Client):
                            "phone": person.get("phone")}
             items = [{"name": i.get("productName") or (i.get("offer") or {}).get("name"), "quantity": i.get("quantity")}
                      for i in order.get("items", [])]
-            result.append({"number": order.get("number"), "status": status, "items": items, "delivery_method": method,
+            result.append({"id": order.get("id"), "number": order.get("number"), "status": status, "items": items, "delivery_method": method,
                            "delivery_type": kind, "city": (delivery.get("address") or {}).get("city"),
                            "courier": courier, "track_number": track, "tracking_url": link})
         return result

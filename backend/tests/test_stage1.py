@@ -1,0 +1,348 @@
+import asyncio
+import json
+from secrets import token_urlsafe
+
+import httpx
+import pytest
+from sqlalchemy import select, text
+
+from backend.app.config import Config
+from backend.app.main import create_app
+from backend.app.models import Settings, SystemLog
+from backend.app.services.agent_service import integrations
+
+API = "/api/v1"
+HOST = "https://fixture.invalid"
+PRODUCT = {"product_id": "7", "product": "Образец", "product_code": "DEMO-7", "price": "120.00",
+           "amount": "4", "status": "A", "full_description": "<p>Инструкция из карточки</p>",
+           "category_ids": [3], "composition": "<b>Компонент</b>"}
+
+
+def reply(content):
+    return {"choices": [{"message": {"content": content}}]}
+
+
+def call(name, **args):
+    return {"choices": [{"message": {"tool_calls": [{"id": name, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}]}}]}
+
+
+class External:
+    def __init__(self):
+        self.sent = []
+        self.requests = []
+        self.llm = []
+        self.failures = []
+        self.waiting = None
+        self.release = None
+
+    async def __call__(self, req):
+        self.requests.append(req)
+        path = req.url.path
+        if self.failures:
+            return httpx.Response(self.failures.pop(0))
+        if path.endswith(("/chat/completions", "/messages")):
+            if self.waiting:
+                self.waiting.set()
+                await self.release.wait()
+            answer = self.llm.pop(0)
+            if isinstance(answer, int):
+                return httpx.Response(answer)
+            data = answer
+        elif path == "/api/products":
+            data = {"products": [PRODUCT, {**PRODUCT, "product_id": "8"}]}
+        elif path == "/api/products/7":
+            data = PRODUCT
+        elif path == "/api/v5/orders":
+            data = {"orders": [{"number": "demo", "status": "ready", "phone": "0000000000", "items": [{"quantity": 2, "productName": "Образец"}],
+                    "delivery": {"code": "cdek", "address": {"city": "Москва"}, "data": {"trackNumber": "test-track", "courierId": 8}}}]}
+        elif path.endswith("/reference/statuses"):
+            data = {"statuses": {"ready": {"code": "ready", "name": "Готов"}}}
+        elif path.endswith("/reference/couriers"):
+            data = {"couriers": [{"id": 8, "firstName": "Курьер", "phone": "0000000000"}]}
+        elif path.endswith("/oauth/token"):
+            data = {"access_token": token_urlsafe(), "expires_in": 3600}
+        elif path == "/v2/orders":
+            data = {"entity": {"statuses": [{"name": "В пути", "date_time": "2026-01-01"}],
+                               "delivery_point": "DEMO", "planned_delivery_date": "2026-01-02"}}
+        elif path == "/v2/deliverypoints":
+            data = [{"location": {"city": "Город", "address": "Тестовый ПВЗ"}}]
+        elif path.startswith("/bot/"):
+            if req.method == "POST":
+                self.sent.append(json.loads(req.content))
+            return httpx.Response(405 if req.method == "HEAD" else 200)
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json=data)
+
+
+@pytest.fixture
+async def env(tmp_path):
+    token = token_urlsafe()
+    config = Config(_env_file=None, database_path=tmp_path / "stage.db", admin_api_token=token,
+                    jivo_webhook_token=token_urlsafe())
+    ext = External()
+    app = create_app(config, httpx.MockTransport(ext))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=HOST,
+                                     headers={"Authorization": "Bearer " + token}) as api:
+            secret = token_urlsafe()
+            response = await api.put(API + "/settings", json={"cdek_url": HOST + "/v2", "cdek_client_secret": secret,
+                "cdek_client_id": "fixture", "retailcrm_url": HOST, "retailcrm_api_key": secret, "cscart_url": HOST,
+                "cscart_email": "test@example.invalid", "cscart_api_key": secret, "jivo_endpoint_url": HOST + "/bot",
+                "jivo_bot_token": secret})
+            assert response.status_code == 200 and secret not in response.text
+            async with app.state.db.session() as db:
+                clients = integrations(app, await db.get(Settings, 1))
+            yield api, ext, clients, app
+
+
+async def provider(api, kinds=("openai",)):
+    providers = [{"name": k, "provider_type": k, "base_url": HOST + "/" + k, "max_tokens": 100,
+                  "api_key": token_urlsafe(), "model": "fixture-model", "priority": i} for i, k in enumerate(kinds)]
+    result = await api.put(API + "/providers", json=providers[::-1])
+    assert result.status_code == 200
+    return result.json()
+
+
+async def playground(api, message="Нужна информация"):
+    response = await api.post(API + "/playground/chat", json={"message": message})
+    assert response.status_code == 200
+    return response.json()
+
+
+async def test_catalog_cache_retry_and_analogs(env):
+    _, ext, clients, _ = env
+    ext.failures = [429, 503]
+    assert (await clients.cscart.search_products("DEMO-7"))[0]["price"] == "120.00"
+    assert ext.requests[-1].url.params["pcode_from_q"] == "Y"
+    await clients.cscart.search_products("DEMO-7")
+    assert len(ext.requests) == 3
+    card = await clients.cscart.get_product(7)
+    assert card["instruction"] == "Инструкция из карточки" and card["composition"] == "Компонент"
+    assert [p["id"] for p in await clients.cscart.get_product_analogs(7)] == [8]
+    assert len([r for r in ext.requests if r.url.path == "/api/products/7"]) == 1
+
+
+async def test_crm_filters_reference_and_courier(env):
+    _, ext, clients, _ = env
+    rows = await clients.retailcrm.find_orders("demo", "8 000 000 00 00", "fixture")
+    req = ext.requests[0]
+    assert req.url.params["filter[customer]"] == "70000000000" and req.url.params["filter[sites][]"] == "fixture"
+    assert req.headers.get("x-api-key")
+    assert rows[0]["status"] == "Готов" and rows[0]["courier"]["name"] == "Курьер"
+    assert rows[0]["items"][0]["quantity"] == 2
+    assert await clients.retailcrm.find_orders("another") == []
+    assert len([r for r in ext.requests if r.url.path.endswith("/statuses")]) == 1
+
+
+async def test_cdek_refresh_and_point(env):
+    _, ext, clients, _ = env
+    await clients.cdek.check_connection()
+    old = clients.cdek.token
+    ext.failures = [401]
+    result = await clients.cdek.get_order_tracking("test-track")
+    assert result["status"] == "В пути" and result["address"] == "Тестовый ПВЗ"
+    assert result["planned_delivery_date"] == "2026-01-02"
+    assert old != clients.cdek.token
+    await clients.cdek.get_order_tracking("test-track")
+    assert sum(r.url.path.endswith("oauth/token") for r in ext.requests) == 2
+
+
+async def test_jivo_wire_format(env):
+    _, ext, clients, _ = env
+    await clients.jivo.send("chat", "client", "Ответ")
+    await clients.jivo.send("chat", "client")
+    msg, invite = ext.sent
+    assert msg["message"]["type"] == "TEXT" and msg["message"]["text"] == "Ответ"
+    assert invite["event"] == "INVITE_AGENT" and invite["client_id"] == "client"
+
+
+@pytest.mark.parametrize("fallback", ["deepseek", "anthropic"])
+async def test_fallback_and_catalog_cycle(env, fallback):
+    api, ext, _, _ = env
+    await provider(api, ("openai", fallback))
+    # Disable the first provider at the upstream on every turn.
+    if fallback == "deepseek":
+        answers = [call("search_catalog", query="Образец"), call("get_product_instruction", product_id=7), reply("Инструкция из карточки")]
+    else:
+        answers = [{"content": [{"type": "tool_use", "id": "search", "name": "search_catalog", "input": {"query": "Образец"}}]},
+                   {"content": [{"type": "tool_use", "id": "card", "name": "get_product_instruction", "input": {"product_id": 7}}]},
+                   {"content": [{"type": "text", "text": "Инструкция из карточки"}]}]
+    for answer in answers:
+        ext.llm.extend([503, answer])
+    result = await playground(api)
+    assert result["provider_used"] == fallback and result["reply"] == "Инструкция из карточки"
+    assert [t["name"] for t in result["tool_calls"]] == ["search_catalog", "get_product_instruction"]
+    requests = [r for r in ext.requests if r.url.path.startswith(("/openai/", f"/{fallback}/"))]
+    assert len(requests) == 6
+    if fallback == "anthropic":
+        assert requests[-1].headers["anthropic-version"] == "2023-06-01"
+        assert json.loads(requests[-1].content)["messages"][-1]["content"][0]["type"] == "tool_result"
+    dashboard = (await api.get(API + "/dashboard")).json()
+    assert dashboard["total_conversations"] == 1 and dashboard["autonomy_percent"] == 100
+    assert dashboard["top_tools"]["search_catalog"] == 1
+    logs = (await api.get(API + "/logs?level=warning&event=provider.failure")).json()
+    assert len(logs) == 3
+
+
+async def test_crm_enrichment_in_playground(env):
+    api, ext, _, _ = env
+    await provider(api)
+    ext.llm = [call("get_order_status", order_number="demo"), reply("В пути")]
+    res = await playground(api)
+    order = res["tool_calls"][0]["result"][0]
+    assert order["tracking_url"].endswith("?order_id=test-track") and order["tracking"]["status"] == "В пути"
+    assert order["courier"]["phone"]
+    transcript = (await api.get(API + f"/conversations/{res['conversation_id']}")).json()
+    assert transcript["messages"][-1]["tool_calls_json"] == res["tool_calls"]
+
+
+def event(kind, mid="event-1"):
+    return {"id": mid, "event": kind, "chat_id": "chat", "client_id": "client",
+            "sender": {"name": "Тест"}, "message": {"text": "Оператор"}}
+
+
+async def wait_until(check):
+    async with asyncio.timeout(5):
+        while not check():
+            await asyncio.sleep(.01)
+
+
+async def test_webhook_duplicates_and_transfer(env):
+    api, ext, _, app = env
+    await provider(api)
+    ext.llm = [call("transfer_to_operator", reason="Просьба")]
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    urls = ["/webhooks/jivo/" + token, "/webhooks/jivo?token=" + token]
+    replies = await asyncio.gather(*(api.post(url, json=event("CLIENT_MESSAGE")) for url in urls))
+    assert all(r.status_code == 200 for r in replies)
+    await wait_until(lambda: ext.sent)
+    assert [m["event"] for m in ext.sent] == ["INVITE_AGENT"]
+    conv = (await api.get(API + "/conversations")).json()[0]
+    assert conv["status"] == "escalated"
+    history = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
+    assert [m["role"] for m in history] == ["user", "assistant"]
+
+
+@pytest.mark.parametrize("kind,status", [("AGENT_JOINED", "escalated"), ("CHAT_CLOSED", "closed")])
+async def test_operator_interrupts_inflight_turn(env, kind, status):
+    api, ext, _, app = env
+    await provider(api)
+    ext.waiting, ext.release = asyncio.Event(), asyncio.Event()
+    ext.llm = [call("transfer_to_operator", reason="Просьба")]
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    await api.post(url, json=event("CLIENT_MESSAGE"))
+    await asyncio.wait_for(ext.waiting.wait(), 3)
+    assert (await api.post(url, json=event(kind, "joined"))).status_code == 200
+    ext.release.set()
+    assert (await api.post(url, json=event("CLIENT_MESSAGE", "next"))).status_code == 200
+    await wait_until(lambda: not ext.llm)
+    conv = (await api.get(API + "/conversations")).json()[0]
+    assert conv["status"] == status
+    messages = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
+    assert [m["role"] for m in messages] == ["user", "user"] and not ext.sent
+
+
+async def test_admin_roundtrip_and_checks(env):
+    api, ext, _, _ = env
+    rows = await provider(api, ("qwen", "glm"))
+    assert rows[0]["api_key"] == "********"
+    rows[1].update(enabled=False, priority=0)
+    assert (await api.put(API + "/providers", json=rows[1:])).status_code == 200
+    ext.llm = [reply("OK")]
+    assert (await api.post(API + f"/providers/{rows[1]['id']}/test")).json()["ok"]
+    assert len((await api.get(API + "/providers")).json()) == 1
+    checks = (await api.post(API + "/settings/test-connections")).json()
+    assert len(checks) == 4 and all(v["ok"] for v in checks.values())
+    assert (await api.get(API + "/dashboard", headers={"authorization": ""})).status_code == 401
+    assert (await api.post("/webhooks/jivo", json=event("CLIENT_MESSAGE"))).status_code == 401
+    assert (await api.put(API + "/settings", json={"history_limit": 0})).status_code == 422
+    assert (await api.put(API + "/settings", json={"bot_enabled": False})).status_code == 200
+    assert (await playground(api))["reply"] is None
+
+
+async def test_production_closed_and_retention(tmp_path):
+    from datetime import timedelta
+    from backend.app.models import now
+
+    app = create_app(Config(_env_file=None, database_path=tmp_path / "prod.db", admin_api_token=""))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=HOST) as api:
+            assert (await api.get(API + "/providers")).status_code == 401
+        async with app.state.db.session() as db:
+            assert await db.scalar(text("pragma journal_mode")) == "wal"
+            assert await db.scalar(text("pragma busy_timeout")) == 30000
+            db.add_all([SystemLog(event="old", level="info", created_at=now()-timedelta(days=31)) for _ in range(505)])
+            db.add(SystemLog(event="new", level="info"))
+            await db.commit()
+        await app.state.db.rotate(30)
+        async with app.state.db.session() as db:
+            assert list(await db.scalars(select(SystemLog.event))) == ["new"]
+
+
+async def test_settings_read_write_and_token_conflict(env):
+    api, _, clients, app = env
+    current = (await api.get(API + "/settings")).json()
+    assert (await api.put(API + "/settings", json=current)).json() == current
+    async with app.state.db.session() as db:
+        assert (await db.get(Settings, 1)).jivo_bot_token == clients.jivo.s.jivo_bot_token
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    assert (await api.post("/webhooks/jivo/" + token, params={"token": "wrong"}, json={})).status_code == 401
+
+
+async def test_invalid_completion_fails_over(env):
+    api, ext, _, _ = env
+    await provider(api, ("openai_compatible", "qwen"))
+    malformed = call("track_cdek", track_number="test-track")
+    malformed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "?"
+    ext.llm = [malformed, call("track_cdek", track_number="test-track"), reply("В пути")]
+    result = await playground(api)
+    assert result["tool_calls"][0]["result"]["status"] == "В пути"
+    assert result["reply"] == "В пути"
+
+
+async def test_iteration_limit_and_escalation_switch(env):
+    api, ext, _, _ = env
+    await provider(api)
+    await api.put(API + "/settings", json={"escalation_enabled": False})
+    ext.llm = [call("search_catalog", query="Образец") for _ in range(5)]
+    result = await playground(api)
+    assert len(result["tool_calls"]) == 6 and result["status"] == "active"
+    assert result["tool_calls"][-1]["result"] == {"transferred": False}
+    assert not ext.llm and not ext.sent
+
+
+async def test_fast_ack_and_ordered_background_delivery(env):
+    api, ext, _, app = env
+    await provider(api)
+    ext.waiting, ext.release = asyncio.Event(), asyncio.Event()
+    ext.llm = [call("search_catalog", query="Образец"), reply("Первый ответ"),
+               call("search_catalog", query="Образец"), reply("Второй ответ")]
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    first = event("CLIENT_MESSAGE")
+    first["message"]["id"] = "first"
+    async with asyncio.timeout(2):
+        response = await api.post(url, json=first)
+    assert response.status_code == 200 and response.json() == {"ok": True}
+    await asyncio.wait_for(ext.waiting.wait(), 3)
+    assert app.state.background_tasks and not ext.sent
+    first["id"] = "retry"
+    await api.post(url, json=first)
+    second = event("CLIENT_MESSAGE")
+    second["message"]["id"] = "second"
+    await api.post(url, json=second)
+    assert len(app.state.chat_locks) == 1
+    ext.release.set()
+    await wait_until(lambda: len(ext.sent) == 2)
+    assert [m["message"]["text"] for m in ext.sent] == ["Первый ответ", "Второй ответ"]
+    await wait_until(lambda: not app.state.background_tasks)
+
+
+async def test_production_surface_and_utc(env):
+    api, _, _, _ = env
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert (await api.get(path)).status_code == 404
+    health = await api.get("/health", headers={"Origin": "http://localhost:5173"})
+    assert health.json() == {"ok": True} and "access-control-allow-origin" not in health.headers
+    assert (await api.get(API + "/logs")).json()[0]["created_at"].endswith(("+00:00", "Z"))

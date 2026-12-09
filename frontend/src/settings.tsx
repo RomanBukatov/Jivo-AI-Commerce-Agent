@@ -1,0 +1,483 @@
+import { useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Box,
+  BrainCircuit,
+  Check,
+  Copy,
+  Database,
+  MessageCircle,
+  Plus,
+  Radio,
+  Save,
+  Trash2,
+  Truck,
+  Unplug,
+} from "lucide-react";
+import {
+  api,
+  names,
+  useData,
+  type Checks,
+  type Provider,
+  type Settings,
+} from "./api";
+import { Note, Toggle, Wait, useAction } from "./ui";
+
+const fields: Record<string, [string, string, string?][]> = {
+  jivo: [
+    ["jivo_endpoint_url", "Адрес отправки ответов", "url"],
+    ["jivo_bot_token", "Ключ бота", "password"],
+  ],
+  cscart: [
+    ["cscart_url", "Адрес магазина", "url"],
+    ["cscart_email", "Электронная почта", "email"],
+    ["cscart_api_key", "Ключ доступа", "password"],
+  ],
+  retailcrm: [
+    ["retailcrm_url", "Адрес системы", "url"],
+    ["retailcrm_site", "Код магазина"],
+    ["retailcrm_api_key", "Ключ доступа", "password"],
+  ],
+  cdek: [
+    ["cdek_url", "Адрес службы доставки", "url"],
+    ["cdek_client_id", "Идентификатор приложения"],
+    ["cdek_client_secret", "Секрет приложения", "password"],
+  ],
+};
+const icons = [MessageCircle, Box, Database, Truck];
+export function Integrations() {
+  const s = useData<Settings>("/settings");
+  return s.data ? (
+    <IntegrationForm initial={s.data} />
+  ) : (
+    <Wait error={s.error} />
+  );
+}
+function IntegrationForm({ initial }: { initial: Settings }) {
+  const [s, set] = useState(initial),
+    [checks, setChecks] = useState<Checks>({}),
+    action = useAction();
+  function edit(k: string, v: string | boolean) {
+    set({ ...s, [k]: v });
+    setChecks({});
+  }
+  const webhook = location.origin + "/webhooks/jivo";
+  async function copy() {
+    if (navigator.clipboard && window.isSecureContext)
+      await navigator.clipboard.writeText(webhook);
+    else {
+      const el = document.createElement("textarea");
+      el.value = webhook;
+      document.body.appendChild(el);
+      el.select();
+      const ok = document.execCommand("copy");
+      el.remove();
+      if (!ok) throw Error("Выделите и скопируйте адрес вручную.");
+    }
+    return "Адрес скопирован. Добавьте согласованный ключ в конец адреса.";
+  }
+  async function save() {
+    const keys = [
+      ...Object.values(fields)
+        .flat()
+        .map((f) => f[0]),
+      "bot_enabled",
+      "escalation_enabled",
+    ];
+    const result = await api<Settings>(
+      "/settings",
+      "PUT",
+      Object.fromEntries(keys.map((k) => [k, s[k]])),
+    );
+    set(result);
+  }
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void action.run(async () => {
+          await save();
+          return "Настройки сохранены.";
+        });
+      }}
+    >
+      <div className="page-head">
+        <h1>Интеграции</h1>
+        <button className="primary" disabled={action.busy}>
+          <Save size={16} />
+          Сохранить
+        </button>
+      </div>
+      <fieldset disabled={action.busy}>
+        <div className="panel switches">
+          <Toggle
+            label="Бот активен"
+            on={s.bot_enabled}
+            set={(v) => edit("bot_enabled", v)}
+          />
+          <Toggle
+            label="Перевод на оператора"
+            on={s.escalation_enabled}
+            set={(v) => edit("escalation_enabled", v)}
+          />
+        </div>
+        <div className="cards-grid">
+          {Object.entries(fields).map(([k, items], i) => {
+            const Icon = icons[i];
+            return (
+              <section className="panel" key={k}>
+                <div className="panel-head">
+                  <div className="flex items-center gap-3">
+                    <span className="round">
+                      <Icon size={20} />
+                    </span>
+                    <h2>{names[k]}</h2>
+                  </div>
+                  <span
+                    className={
+                      "signal " +
+                      (checks[k] ? (checks[k].ok ? "ok" : "error") : "unknown")
+                    }
+                  >
+                    <i />
+                    {checks[k]
+                      ? checks[k].ok
+                        ? "На связи"
+                        : "Ошибка связи"
+                      : "Нет проверки"}
+                  </span>
+                </div>
+                {items.map(([field, label, type]) => (
+                  <label key={field}>
+                    {label}
+                    <input
+                      type={type || "text"}
+                      autoComplete="off"
+                      value={String(s[field] ?? "")}
+                      onChange={(e) => edit(field, e.target.value)}
+                    />
+                  </label>
+                ))}
+                {k === "jivo" && (
+                  <label>
+                    Входящий адрес без ключа
+                    <div className="copy">
+                      <input readOnly value={webhook} />
+                      <button
+                        type="button"
+                        aria-label="Скопировать адрес"
+                        onClick={() => action.run(copy)}
+                      >
+                        <Copy size={16} />
+                      </button>
+                    </div>
+                  </label>
+                )}
+              </section>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            action.run(async () => {
+              await save();
+              setChecks(
+                await api<Checks>("/settings/test-connections", "POST"),
+              );
+              return "Настройки сохранены, проверка завершена.";
+            })
+          }
+        >
+          <Radio size={16} />
+          Сохранить и проверить все подключения
+        </button>
+      </fieldset>
+      <Note text={action.notice} />
+    </form>
+  );
+}
+const types: Record<string, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic Claude",
+  deepseek: "DeepSeek",
+  qwen: "Qwen",
+  glm: "GLM",
+  openai_compatible: "Совместимый API",
+};
+export function Models() {
+  const s = useData<Settings>("/settings"),
+    p = useData<Provider[]>("/providers");
+  return s.data && p.data ? (
+    <>
+      <div className="page-head">
+        <h1>Нейросети и промпт</h1>
+      </div>
+      <ProviderForm initial={p.data} />
+      <Prompt initial={s.data} />
+    </>
+  ) : (
+    <Wait error={s.error || p.error} />
+  );
+}
+function ProviderForm({ initial }: { initial: Provider[] }) {
+  const [rows, setRows] = useState(initial),
+    [kind, setKind] = useState("openai"),
+    [health, setHealth] = useState<Record<number, string>>({}),
+    action = useAction();
+  function change(i: number, patch: Partial<Provider>) {
+    setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  }
+  function move(i: number, delta: number) {
+    const next = [...rows];
+    [next[i], next[i + delta]] = [next[i + delta], next[i]];
+    setRows(next);
+  }
+  async function save() {
+    const saved = await api<Provider[]>(
+      "/providers",
+      "PUT",
+      rows.map((p, i) => ({ ...p, priority: i + 1 })),
+    );
+    setRows(saved);
+    return saved;
+  }
+  return (
+    <form
+      className="provider-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void action.run(async () => {
+          await save();
+          return "Цепочка сохранена.";
+        });
+      }}
+    >
+      <fieldset disabled={action.busy}>
+        <div className="panel">
+          <div className="panel-head">
+            <h2>Очередь нейросетей</h2>
+            <BrainCircuit size={20} />
+          </div>
+          <p className="muted">
+            Если нейросеть недоступна, ассистент обращается к следующей
+            включённой модели.
+          </p>
+          <div className="chain">
+            {rows.map((p, i) => (
+              <span key={i}>
+                {i > 0 && " → "}
+                <b>{i + 1}</b> {p.name}
+              </span>
+            ))}
+          </div>
+          <div className="toolbar">
+            <select
+              aria-label="Тип новой нейросети"
+              value={kind}
+              onChange={(e) => setKind(e.target.value)}
+            >
+              {Object.entries(types).map(([k, n]) => (
+                <option value={k} key={k}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() =>
+                setRows([
+                  ...rows,
+                  {
+                    name: types[kind],
+                    provider_type: kind,
+                    model: "",
+                    base_url: "",
+                    api_key: "",
+                    priority: rows.length + 1,
+                    enabled: true,
+                    timeout_seconds: 30,
+                    max_tokens: 1024,
+                  },
+                ])
+              }
+            >
+              <Plus size={16} />
+              Добавить
+            </button>
+          </div>
+        </div>
+        {rows.map((p, i) => (
+          <section className="panel provider" key={p.id ?? "new" + i}>
+            <div className="panel-head">
+              <div>
+                <small>Приоритет {i + 1}</small>
+                <h2>{p.name || types[p.provider_type]}</h2>
+              </div>
+              <Toggle
+                label="Включена"
+                on={p.enabled}
+                set={(v) => change(i, { enabled: v })}
+              />
+            </div>
+            <div className="form-grid">
+              {(
+                [
+                  ["name", "Название", "text"],
+                  ["model", "Модель", "text"],
+                  ["base_url", "Базовый адрес", "url"],
+                  ["api_key", "Ключ доступа", "password"],
+                ] as const
+              ).map(([k, label, type]) => (
+                <label key={k}>
+                  {label}
+                  <input
+                    required={k !== "api_key"}
+                    type={type}
+                    value={p[k]}
+                    onChange={(e) => change(i, { [k]: e.target.value })}
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="toolbar">
+              <button type="button" disabled={!i} onClick={() => move(i, -1)}>
+                <ArrowUp size={15} />
+                Выше
+              </button>
+              <button
+                type="button"
+                disabled={i === rows.length - 1}
+                onClick={() => move(i, 1)}
+              >
+                <ArrowDown size={15} />
+                Ниже
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  action.run(async () => {
+                    const saved = await save();
+                    const start = performance.now();
+                    const r = await api<{ ok: boolean }>(
+                      "/providers/" + saved[i].id + "/test",
+                      "POST",
+                    );
+                    setHealth((h) => ({
+                      ...h,
+                      [saved[i].id!]: r.ok
+                        ? "На связи · " +
+                          Math.round(performance.now() - start) +
+                          " мс"
+                        : "Модель недоступна",
+                    }));
+                    return "Проверена сохранённая конфигурация.";
+                  })
+                }
+              >
+                <Radio size={15} />
+                Проверить модель
+              </button>
+              <button
+                type="button"
+                aria-label={"Удалить " + p.name}
+                onClick={() => setRows(rows.filter((_, j) => j !== i))}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+            {p.id && health[p.id] && <p role="status">{health[p.id]}</p>}
+          </section>
+        ))}
+        <button className="primary">
+          <Save size={16} />
+          Сохранить очередь
+        </button>
+      </fieldset>
+      <Note text={action.notice} />
+    </form>
+  );
+}
+function Prompt({ initial }: { initial: Settings }) {
+  const [prompt, set] = useState(initial.system_prompt),
+    [temp, setTemp] = useState(initial.temperature),
+    [limit, setLimit] = useState(initial.history_limit),
+    a = useAction();
+  return (
+    <form
+      className="panel prompt"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void a.run(async () => {
+          await api("/settings", "PUT", {
+            system_prompt: prompt,
+            temperature: temp,
+            history_limit: limit,
+          });
+          return "Правила ассистента сохранены.";
+        });
+      }}
+    >
+      <fieldset disabled={a.busy}>
+        <div className="panel-head">
+          <h2>Правила ассистента</h2>
+        </div>
+        <label>
+          Системный промпт
+          <textarea
+            required
+            maxLength={32000}
+            rows={7}
+            value={prompt}
+            onChange={(e) => set(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          onClick={() =>
+            a.run(async () => {
+              set(
+                (await api<{ text: string }>("/settings/default-prompt")).text,
+              );
+              return "Базовый промпт восстановлен в редакторе.";
+            })
+          }
+        >
+          Сбросить на базовый промпт
+        </button>
+        <div className="form-grid">
+          <label>
+            Температура
+            <input
+              type="number"
+              min="0"
+              max="1"
+              step=".01"
+              required
+              value={temp}
+              onChange={(e) => setTemp(+e.target.value)}
+            />
+          </label>
+          <label>
+            Память диалога, сообщений
+            <input
+              type="number"
+              min="1"
+              max="200"
+              required
+              value={limit}
+              onChange={(e) => setLimit(+e.target.value)}
+            />
+          </label>
+        </div>
+        <button className="primary">
+          <Check size={16} />
+          Сохранить правила
+        </button>
+        <Note text={a.notice} />
+      </fieldset>
+    </form>
+  );
+}

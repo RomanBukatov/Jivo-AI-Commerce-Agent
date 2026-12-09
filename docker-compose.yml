@@ -1,0 +1,34 @@
+x-common: &common
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+services:
+  backend:
+    <<: *common
+    build: ./backend
+    mem_limit: 512m
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Moscow}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      JIVO_WEBHOOK_TOKEN: ${JIVO_WEBHOOK_TOKEN:-}
+      DATABASE_PATH: /app/data/agent.db
+    volumes:
+      - jivo_ai_data:/app/data
+  frontend:
+    <<: *common
+    build: ./frontend
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+volumes:
+  jivo_ai_data:

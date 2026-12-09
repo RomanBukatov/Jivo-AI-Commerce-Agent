@@ -1,0 +1,137 @@
+import json
+from time import monotonic
+
+from pydantic import ValidationError
+from sqlalchemy import func, select, update
+
+from .. import schemas
+from ..clients.base import UpstreamError
+from ..clients.cdek import CDEKClient
+from ..clients.cscart import CSCartClient
+from ..clients.jivo import JivoClient
+from ..clients.retailcrm import RetailCRMClient
+from ..models import Conversation, Message, Provider, Settings, now
+from .llm_router import LLMRouter, ProvidersUnavailable
+
+
+TOOLS = {
+    "search_catalog": (schemas.Catalog, "Поиск товаров по названию или артикулу."),
+    "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки товара."),
+    "find_product_analogs": (schemas.Product, "Связанные товары в наличии. Общая категория не доказывает медицинскую взаимозаменяемость."),
+    "get_order_status": (schemas.Order, "Найти заказ по номеру или телефону, проверить доставку и курьера."),
+    "track_cdek": (schemas.Track, "Статус отправления СДЭК по трек-номеру."),
+    "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных."),
+}
+
+
+class Integrations:
+    def __init__(self, http, settings):
+        self.cscart = CSCartClient(http, settings)
+        self.retailcrm = RetailCRMClient(http, settings)
+        self.cdek = CDEKClient(http, settings)
+        self.jivo = JivoClient(http, settings)
+
+
+def integrations(app, settings):
+    key = tuple(getattr(settings, c.name) for c in Settings.__table__.columns)
+    if getattr(app.state, "integration_key", None) != key:
+        app.state.integrations = Integrations(app.state.http, settings)
+        app.state.integration_key = key
+    return app.state.integrations
+
+
+async def execute(clients, name, args, settings):
+    if name == "get_order_status":
+        orders = await clients.retailcrm.find_orders(**args, site=settings.retailcrm_site)
+        for order in orders:
+            if order["courier"] and (order["city"] or "").casefold() != "москва":
+                order["courier"].pop("phone", None)
+            if order["delivery_type"] == "СДЭК" and order["track_number"]:
+                try:
+                    order["tracking"] = await clients.cdek.get_order_tracking(str(order["track_number"]))
+                except UpstreamError:
+                    order["tracking"] = {"error": "tracking_unavailable"}
+        return orders
+    if name == "transfer_to_operator":
+        return {"transferred": settings.escalation_enabled}
+    methods = {"search_catalog": clients.cscart.search_products, "get_product_instruction": clients.cscart.get_product,
+               "find_product_analogs": clients.cscart.get_product_analogs, "track_cdek": clients.cdek.get_order_tracking}
+    if name == "track_cdek":
+        return await methods[name](args["track_number"])
+    return await methods[name](**args)
+
+
+async def handle_user_message(app, db, user):
+    start = monotonic()
+    conv = await db.get(Conversation, user.conversation_id)
+    settings = await db.get(Settings, 1)
+    if conv.status != "active" or not settings.bot_enabled:
+        user.pending = False
+        await db.commit()
+        return None
+    clients = integrations(app, settings)
+    providers = (await db.scalars(select(Provider).where(Provider.enabled))).all()
+    sequence = func.coalesce(Message.reply_to, Message.id)
+    query = select(Message).where(Message.conversation_id == conv.id, sequence <= user.id)
+    rows = (await db.scalars(query.order_by(sequence.desc(), Message.id.desc()).limit(settings.history_limit))).all()
+    messages = [{"role": m.role, "content": m.content} for m in reversed(rows)]
+    # Return the read connection to the pool while waiting for external services.
+    await db.commit()
+    definitions = [{"name": n, "description": d, "parameters": schema.model_json_schema()}
+                   for n, (schema, d) in TOOLS.items()]
+    trace = []
+    provider = model = None
+    escalated = False
+    text = ""
+    router = LLMRouter(app.state.http, db)
+    for _ in range(5):
+        try:
+            turn = await router.complete(providers, settings.system_prompt, messages, definitions, settings.temperature)
+        except ProvidersUnavailable:
+            break
+        provider, model = turn.provider, turn.model
+        if not turn.calls:
+            if any(t["result"] and "error" not in t["result"] for t in trace):
+                text = turn.text
+            break
+        messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls})
+        for call in turn.calls[:12]:
+            name = call["function"]["name"]
+            args = {}
+            try:
+                args = json.loads(call["function"]["arguments"])
+                parsed = TOOLS[name][0].model_validate(args)
+                result = await execute(clients, name, parsed.model_dump(), settings)
+            except (ValueError, KeyError, TypeError, ValidationError, UpstreamError):
+                result = {"error": "tool_unavailable_or_invalid_arguments"}
+            trace.append({"name": name, "arguments": args, "result": result})
+            if name == "transfer_to_operator":
+                escalated = result.get("transferred", False)
+                text = "Передаю обращение оператору." if escalated else "Сейчас перевод на оператора недоступен."
+                break
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+        if text:
+            break
+    if not text:
+        escalated = settings.escalation_enabled
+        text = "Передаю обращение оператору." if escalated else "Сейчас недостаточно данных для ответа."
+        trace.append({"name": "transfer_to_operator", "arguments": {"reason": "insufficient_data"}, "result": {"transferred": escalated}})
+    # Acquire the write slot conditionally so that a human joining during generation wins.
+    changes = {"updated_at": now()}
+    if escalated:
+        changes.update(status="escalated", handed_off=True)
+    claimed = await db.execute(update(Conversation).where(
+        Conversation.id == conv.id, Conversation.status == "active",
+        select(Settings.bot_enabled).where(Settings.id == 1).scalar_subquery(),
+    ).values(**changes).execution_options(synchronize_session=False))
+    user.pending = False
+    await db.refresh(conv)
+    if not claimed.rowcount:
+        await db.commit()
+        return None
+    answer = Message(conversation_id=conv.id, reply_to=user.id, role="assistant", content=text, provider_used=provider, model_used=model,
+                     latency_ms=round((monotonic()-start)*1000), tool_calls_json=trace, escalated=escalated,
+                     pending=conv.source == "jivo")
+    db.add(answer)
+    await db.commit()
+    return answer

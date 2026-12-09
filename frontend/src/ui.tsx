@@ -76,6 +76,32 @@ export function TraceView({ calls }: { calls: Trace[] }) {
     )
   );
 }
+
+function MessageText({ text }: { text: string }) {
+  const plain = text
+    .replace(/^ {0,3}#{1,6}[ \t]+/gm, "")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g,
+      (_, label: string, url: string) => label.trim() === url ? url : `${label} (${url})`)
+    .replace(/(\*\*|__|`)([^\n]+?)\1/g, "$2");
+  const parts = plain.split(/(https:\/\/[^\s<>"`]+)/g);
+  return (
+    <p>{parts.map((part, index) => {
+      if (index % 2 === 0) return part.replace(/\*\*|__|`/g, "");
+      let url = part.replace(/[.,!?;:…]+$/, "");
+      for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+        const count = (character: string) => url.split(character).length - 1;
+        while (url.endsWith(close) && count(close) > count(open)) url = url.slice(0, -1);
+      }
+      return (
+        <span key={index}>
+          <a href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+          {part.slice(url.length)}
+        </span>
+      );
+    })}</p>
+  );
+}
+
 export function Bubble({ m }: { m: Message }) {
   const bot = m.role === "assistant";
   return (
@@ -85,7 +111,7 @@ export function Bubble({ m }: { m: Message }) {
         <b>{bot ? "Ассистент" : m.role === "system" ? "Система" : "Клиент"}</b>
         {m.created_at && <small>{date(m.created_at)}</small>}
       </header>
-      <p>{m.content}</p>
+      <MessageText text={m.content} />
       {bot && (
         <div className="chips">
           {m.provider_used && (

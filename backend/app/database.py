@@ -5,7 +5,15 @@ from sqlalchemy import URL, delete, event, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from .models import Base, Settings, SystemLog, now
+from .models import Base, Provider, Settings, SystemLog, now
+
+
+DEFAULT_PROVIDERS = (
+    ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-6-luna"),
+    ("anthropic", "Anthropic Claude", "https://api.anthropic.com/v1", "claude-haiku-5-5"),
+    ("glm", "GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash"),
+    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+)
 
 
 class Database:
@@ -24,7 +32,13 @@ class Database:
     async def initialize(self):
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(insert(Settings).values(id=1).on_conflict_do_nothing())
+            settings = await conn.execute(insert(Settings).values(id=1).on_conflict_do_nothing())
+            if settings.rowcount:
+                await conn.execute(insert(Provider).on_conflict_do_nothing(), [
+                    dict(id=priority, provider_type=kind, name=name, base_url=url, model=model,
+                         api_key="", enabled=False, priority=priority, timeout_seconds=30, max_tokens=1024)
+                    for priority, (kind, name, url, model) in enumerate(DEFAULT_PROVIDERS, 1)
+                ])
 
     async def rotate(self, days):
         cutoff = now() - timedelta(days=days)

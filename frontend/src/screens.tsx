@@ -16,6 +16,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Trash2,
   Truck,
 } from "lucide-react";
 import {
@@ -206,6 +207,12 @@ export function Playground() {
   useEffect(() => {
     end.current?.scrollIntoView({ block: "nearest" });
   }, [messages]);
+  function resetChat() {
+    setMessages([]);
+    setSession("");
+    setClosed(false);
+    setInput("");
+  }
   function send(value: string) {
     if (!value.trim() || action.busy || closed) return;
     setInput("");
@@ -254,19 +261,29 @@ export function Playground() {
     <>
       <div className="page-head">
         <h1>Песочница чата</h1>
-        <button
-          disabled={action.busy}
-          onClick={() => {
-            setMessages([]);
-            setSession("");
-            setClosed(false);
-            setInput("");
-            void action.run(async () => {});
-          }}
-        >
-          <Plus size={16} />
-          Новый диалог
-        </button>
+        <div className="toolbar">
+          <button
+            disabled={action.busy}
+            onClick={() => {
+              resetChat();
+              void action.run(async () => {});
+            }}
+          >
+            <Plus size={16} />
+            Новый диалог
+          </button>
+          <button disabled={action.busy} onClick={() => {
+            if (!window.confirm("Удалить все тестовые диалоги песочницы?")) return;
+            void action.run(async () => {
+              const result = await api<{ deleted: number }>("/playground/conversations", "DELETE");
+              resetChat();
+              return `Удалено тестовых диалогов — ${result.deleted}.`;
+            });
+          }}>
+            <Trash2 size={16} />
+            Очистить историю песочницы
+          </button>
+        </div>
       </div>
       <section className="panel chatbox">
         <div className="thread">
@@ -436,6 +453,7 @@ function Transcript({ id, tick }: { id: number; tick: number }) {
 }
 
 const events: Record<string, string> = {
+  "jivo.delivery_ok": "JivoChat принял запрос",
   "provider.failure": "Ошибка нейросети",
   "settings.updated": "Настройки обновлены",
   "providers.updated": "Список нейросетей изменён",

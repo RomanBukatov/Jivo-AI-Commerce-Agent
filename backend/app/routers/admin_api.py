@@ -1,8 +1,11 @@
 import asyncio
 from collections import Counter
+from contextlib import AsyncExitStack
+from time import monotonic
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from ..clients.base import UpstreamError
@@ -96,13 +99,45 @@ async def save_providers(body: list[ProviderInput], db=Depends(session)):
     return await providers(db)
 
 
-@router.post("/providers/{provider_id}/test")
-async def test_provider(provider_id: int, request: Request, db=Depends(session)):
+@router.get("/providers/{provider_id}/models")
+async def provider_models(provider_id: int, request: Request, db=Depends(session)):
     row = await db.get(Provider, provider_id)
     if not row:
         raise HTTPException(404)
     try:
-        await LLMRouter(request.app.state.http, db).complete([row], "Reply OK.", [{"role": "user", "content": "ping"}], [], 0, probe=True)
+        return await LLMRouter(request.app.state.http, db).list_models(row)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(424, "Provider model catalog unavailable") from None
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider(provider_id: int, request: Request, tool_calling: bool = False, db=Depends(session)):
+    row = await db.get(Provider, provider_id)
+    if not row:
+        raise HTTPException(404)
+    router = LLMRouter(request.app.state.http, db)
+    if tool_calling:
+        started = monotonic()
+        tools = [{"name": "read_test_value", "description": "Read a synthetic test value",
+                  "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}]
+        messages = [{"role": "user", "content":
+                     "Call read_test_value with no arguments, then reply with exactly its result."}]
+        try:
+            turn = await router.complete([row], "Follow the test instruction.", messages, tools, 0, probe=True)
+            if len(turn.calls) != 1 or turn.calls[0]["function"]["name"] != "read_test_value":
+                return {"ok": False}
+            messages.extend([
+                {"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls,
+                 "_responses": turn.response_items},
+                {"role": "tool", "tool_call_id": turn.calls[0]["id"], "content": "CHECK_OK"},
+            ])
+            answer = await router.complete([row], "Follow the test instruction.", messages, tools, 0, probe=True)
+            return {"ok": not answer.calls and answer.text.strip() == "CHECK_OK",
+                    "model_used": answer.model, "latency_ms": round((monotonic() - started) * 1000)}
+        except ProvidersUnavailable:
+            return {"ok": False}
+    try:
+        await router.complete([row], "Reply OK.", [{"role": "user", "content": "ping"}], [], 0, probe=True)
         return {"ok": True}
     except ProvidersUnavailable:
         return {"ok": False}
@@ -124,6 +159,19 @@ async def playground(body: Playground, request: Request, db=Depends(session)):
                 "provider_used": answer.provider_used if answer else None, "model_used": answer.model_used if answer else None,
                 "latency_ms": answer.latency_ms if answer else None, "tool_calls": answer.tool_calls_json if answer else [],
                 "status": conv.status}
+
+
+@router.delete("/playground/conversations")
+async def clear_playground(request: Request, db=Depends(session)):
+    async with AsyncExitStack() as locks:
+        for lock in request.app.state.playground_locks:
+            await locks.enter_async_context(lock)
+        playground_chats = Conversation.source == "playground"
+        await db.execute(delete(Message).where(Message.conversation_id.in_(
+            select(Conversation.id).where(playground_chats))))
+        removed = await db.execute(delete(Conversation).where(playground_chats))
+        await db.commit()
+    return {"deleted": removed.rowcount}
 
 
 @router.get("/conversations")

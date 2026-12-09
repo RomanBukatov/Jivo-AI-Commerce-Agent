@@ -13,6 +13,7 @@ from backend.app.config import Config
 from backend.app.main import create_app
 from backend.app.models import Settings, SystemLog
 from backend.app.services.agent_service import analogs_for_model, integrations
+from backend.app.services.chat_text import HANDOFF_MESSAGE, START_GREETING, sanitize_chat_text
 
 API = "/api/v1"
 HOST = "https://fixture.invalid"
@@ -46,7 +47,7 @@ class External:
         path = req.url.path
         if self.failures:
             return httpx.Response(self.failures.pop(0))
-        if path.endswith(("/chat/completions", "/messages")):
+        if path.endswith(("/chat/completions", "/messages", "/responses", "/models")):
             if self.waiting:
                 self.waiting.set()
                 await self.release.wait()
@@ -331,12 +332,18 @@ async def test_webhook_duplicates_and_transfer(env):
     urls = ["/webhooks/jivo/" + token, "/webhooks/jivo?token=" + token]
     replies = await asyncio.gather(*(api.post(url, json=event("CLIENT_MESSAGE")) for url in urls))
     assert all(r.status_code == 200 for r in replies)
-    await wait_until(lambda: ext.sent)
-    assert [m["event"] for m in ext.sent] == ["INVITE_AGENT"]
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    assert [m["event"] for m in ext.sent] == ["BOT_MESSAGE", "INVITE_AGENT"]
+    assert ext.sent[0]["message"]["text"] == HANDOFF_MESSAGE
+    assert "message" not in ext.sent[1] and ext.sent[0]["id"] != ext.sent[1]["id"]
     conv = (await api.get(API + "/conversations")).json()[0]
     assert conv["status"] == "escalated"
     history = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
     assert [m["role"] for m in history] == ["user", "assistant"]
+    logs = (await api.get(API + "/logs", params={"event": "jivo.delivery_ok"})).json()
+    assert [(log["details"]["jivo_event"], log["details"]["status"]) for log in logs] == [
+        ("INVITE_AGENT", 200), ("BOT_MESSAGE", 200)]
+    assert all(log["details"]["message_id"] == history[1]["id"] for log in logs)
 
 
 @pytest.mark.parametrize("escalation,endpoint", [(True, HOST + "/bot/channel"), (False, HOST + "/bot/channel"), (True, "")])
@@ -359,8 +366,8 @@ async def test_jivo_webhook_alias_when_paused(env, escalation, endpoint):
     if escalation and endpoint:
         await wait_until(lambda: ext.sent)
         await wait_until(lambda: not app.state.background_tasks)
-        assert [message["event"] for message in ext.sent] == ["INVITE_AGENT"]
-        assert [str(req.url) for req in ext.requests] == [endpoint]
+        assert [message["event"] for message in ext.sent] == ["BOT_MESSAGE", "INVITE_AGENT"]
+        assert [str(req.url) for req in ext.requests] == [endpoint, endpoint]
         conv = (await api.get(API + "/conversations")).json()[0]
         assert conv["status"] == "escalated"
     else:
@@ -497,6 +504,100 @@ async def test_fast_ack_and_ordered_background_delivery(env):
     await wait_until(lambda: len(ext.sent) == 2)
     assert [m["message"]["text"] for m in ext.sent] == ["Первый ответ", "Второй ответ"]
     await wait_until(lambda: not app.state.background_tasks)
+
+
+def test_sanitize_chat_text():
+    text = "### **Наличие**\n* __20 таблеток__ за `120 ₽`\n[Карточка](https://shop.invalid/a_(20))"
+    cleaned = "Наличие\n• 20 таблеток за 120 ₽\nКарточка (https://shop.invalid/a_(20))"
+    assert sanitize_chat_text(text) == cleaned
+    assert sanitize_chat_text(cleaned) == cleaned
+    assert sanitize_chat_text("[https://shop.invalid/a](https://shop.invalid/a)") == "https://shop.invalid/a"
+
+
+async def test_start_greeting_without_llm_and_playground_cleanup(env):
+    api, ext, _, app = env
+    await provider(api)
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    payload = event("CLIENT_MESSAGE")
+    payload["message"]["text"] = "/start abc123"
+    assert (await api.post(url, json=payload)).status_code == 200
+    await wait_until(lambda: ext.sent and not app.state.background_tasks)
+    assert [req.url.path.startswith("/bot/") for req in ext.requests] == [True]
+    assert [(m["event"], m["message"]["text"]) for m in ext.sent] == [("BOT_MESSAGE", START_GREETING)]
+    jivo = (await api.get(API + "/conversations", params={"source": "jivo"})).json()[0]
+    result = await playground(api, "/start abc123")
+    assert result["reply"] == START_GREETING and result["status"] == "active"
+    assert result["model_used"] is None and result["tool_calls"] == []
+    assert (await api.delete(API + "/playground/conversations", headers={"Authorization": ""})).status_code == 401
+    assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 1}
+    assert (await api.get(API + f"/conversations/{result['conversation_id']}")).status_code == 404
+    retained = (await api.get(API + f"/conversations/{jivo['id']}")).json()
+    assert retained["messages"][1]["content"] == START_GREETING and retained["status"] == "active"
+    assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 0}
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
+async def test_gpt6_tool_cycle(env, model):
+    api, ext, _, _ = env
+    rows = await provider(api)
+    rows[0]["model"] = model
+    assert (await api.put(API + "/providers", json=rows)).status_code == 200
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"}
+    function = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "search_catalog", "arguments": '{"query":"Образец"}'}
+    text = "### **Образец**\n[Карточка](https://shop.invalid/a)"
+    if model == "gpt-6-luna":
+        ext.llm = [call("search_catalog", query="Образец"), reply(text)]
+    else:
+        ext.llm = [{"output": [reasoning, function]},
+                   {"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}]
+    result = await playground(api)
+    assert result["reply"] == "Образец\nКарточка (https://shop.invalid/a)"
+    assert result["model_used"] == model and result["tool_calls"][0]["name"] == "search_catalog"
+    first, last = ext.requests[0], ext.requests[-1]
+    bodies = [json.loads(req.content) for req in (first, last)]
+    assert all("temperature" not in body and "max_tokens" not in body and body["store"] is False for body in bodies)
+    if model == "gpt-6-luna":
+        assert first.url.path.endswith("/chat/completions")
+        assert bodies[0]["reasoning_effort"] == "none" and bodies[0]["max_completion_tokens"] == 100
+        assert bodies[1]["messages"][-1]["tool_call_id"] == "search_catalog"
+        assert "_responses" not in bodies[1]["messages"][-2]
+    else:
+        assert first.url.path.endswith("/responses")
+        assert bodies[0]["tools"][0]["strict"] is False and bodies[0]["max_output_tokens"] == 100
+        assert bodies[1]["input"][-3:-1] == [reasoning, function]
+        assert bodies[1]["input"][-1]["call_id"] == "call_1"
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5-5"])
+async def test_claude_55_omits_temperature(env, model):
+    api, ext, _, _ = env
+    rows = await provider(api, ("anthropic",))
+    rows[0]["model"] = model
+    assert (await api.put(API + "/providers", json=rows)).status_code == 200
+    ext.llm = [{"content": [{"type": "text", "text": "OK"}]}]
+    assert (await api.post(API + f"/providers/{rows[0]['id']}/test")).json() == {"ok": True}
+    assert len(ext.requests) == 1 and "temperature" not in json.loads(ext.requests[0].content)
+
+
+async def test_provider_model_catalog(env):
+    api, ext, _, _ = env
+    rows = await provider(api, ("anthropic", "glm", "openai_compatible"))
+    for row in rows:
+        row["base_url"] = HOST
+    assert (await api.put(API + "/providers", json=rows)).status_code == 200
+    ext.llm = [{"data": [{"id": "z"}], "has_more": True, "last_id": "z"},
+               {"data": [{"id": "a"}, {"id": "z"}]}, {"data": [{"id": "glm-5.3-flash"}]}, 403]
+    catalog = API + "/providers/{}/models"
+    assert (await api.get(catalog.format(rows[0]["id"]))).json() == ["a", "z"]
+    first, second = ext.requests
+    assert first.method == "GET" and first.url.path == "/v1/models"
+    assert "x-api-key" in first.headers and "anthropic-version" in first.headers
+    assert second.url.params["after_id"] == "z"
+    assert (await api.get(catalog.format(rows[1]["id"]))).json() == ["glm-5.3-flash"]
+    assert ext.requests[-1].url.path == "/api/paas/v4/models" and "authorization" in ext.requests[-1].headers
+    assert (await api.get(catalog.format(rows[2]["id"]))).status_code == 424
+    assert (await api.get(catalog.format(999))).status_code == 404
 
 
 async def test_production_surface_and_utc(env):

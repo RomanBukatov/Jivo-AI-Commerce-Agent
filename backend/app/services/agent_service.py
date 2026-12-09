@@ -11,6 +11,7 @@ from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
 from ..models import Conversation, Message, Provider, Settings, now
+from .chat_text import HANDOFF_MESSAGE, START_GREETING, is_start_command, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
 
 
@@ -97,7 +98,7 @@ def include_cdek_status(text, trace):
             if status.casefold() not in text.casefold():
                 details.append(f"Статус СДЭК для заказа №{order['number']} — «{status}».")
             if url not in text:
-                details.append(f"[Отследить заказ №{order['number']} в СДЭК]({url})")
+                details.append(f"Отследить заказ №{order['number']} в СДЭК: {url}")
             if details:
                 text += "\n\n" + " ".join(details)
     return text
@@ -112,15 +113,7 @@ def analogs_for_model(products):
     return groups
 
 
-async def handle_user_message(app, db, user):
-    start = monotonic()
-    conv = await db.get(Conversation, user.conversation_id)
-    settings = await db.get(Settings, 1)
-    is_jivo = conv.source == "jivo"
-    if conv.status != "active" or (is_jivo and not settings.bot_enabled):
-        user.pending = False
-        await db.commit()
-        return None
+async def generate_reply(app, db, conv, user, settings):
     clients = integrations(app, settings)
     providers = (await db.scalars(select(Provider).where(Provider.enabled))).all()
     sequence = func.coalesce(Message.reply_to, Message.id)
@@ -145,9 +138,10 @@ async def handle_user_message(app, db, user):
         provider, model = turn.provider, turn.model
         if not turn.calls:
             if any(t["result"] and "error" not in t["result"] for t in trace):
-                text = include_cdek_status(turn.text, trace) if turn.text else ""
+                text = sanitize_chat_text(include_cdek_status(turn.text, trace))
             break
-        messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls})
+        messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls,
+                         "_responses": turn.response_items})
         for call in turn.calls[:12]:
             name = call["function"]["name"]
             args = {}
@@ -160,7 +154,7 @@ async def handle_user_message(app, db, user):
             trace.append({"name": name, "arguments": args, "result": result})
             if name == "transfer_to_operator":
                 escalated = result.get("transferred", False)
-                text = "Передаю обращение оператору." if escalated else "Сейчас перевод на оператора недоступен."
+                text = HANDOFF_MESSAGE if escalated else "Сейчас перевод на оператора недоступен."
                 break
             model_result = analogs_for_model(result) if name == "find_product_analogs" and isinstance(result, list) else result
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(model_result, ensure_ascii=False)})
@@ -168,8 +162,24 @@ async def handle_user_message(app, db, user):
             break
     if not text:
         escalated = settings.escalation_enabled
-        text = "Передаю обращение оператору." if escalated else "Сейчас недостаточно данных для ответа."
+        text = HANDOFF_MESSAGE if escalated else "Сейчас недостаточно данных для ответа."
         trace.append({"name": "transfer_to_operator", "arguments": {"reason": "insufficient_data"}, "result": {"transferred": escalated}})
+    return text, provider, model, trace, escalated
+
+
+async def handle_user_message(app, db, user):
+    start = monotonic()
+    conv = await db.get(Conversation, user.conversation_id)
+    settings = await db.get(Settings, 1)
+    is_jivo = conv.source == "jivo"
+    if conv.status != "active" or (is_jivo and not settings.bot_enabled):
+        user.pending = False
+        await db.commit()
+        return None
+    if is_start_command(user.content):
+        text, provider, model, trace, escalated = START_GREETING, None, None, [], False
+    else:
+        text, provider, model, trace, escalated = await generate_reply(app, db, conv, user, settings)
     # Acquire the write slot conditionally so that a human joining during generation wins.
     changes = {"updated_at": now()}
     if escalated:

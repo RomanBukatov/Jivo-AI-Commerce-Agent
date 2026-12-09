@@ -11,6 +11,7 @@ from ..database import session
 from ..models import Conversation, Message, Settings, SystemLog, now
 from ..security import verify
 from ..services.agent_service import handle_user_message, integrations
+from ..services.chat_text import HANDOFF_MESSAGE, is_start_command, sanitize_chat_text
 
 router = APIRouter()
 
@@ -76,13 +77,13 @@ async def process_one(app, conversation_id):
             if settings.bot_enabled:
                 await handle_user_message(app, db, msg)
                 return True
-            if can_handoff:
+            if can_handoff and not is_start_command(msg.content):
                 claimed = await db.execute(update(Conversation)
                     .where(Conversation.id == conv.id, Conversation.status == "active")
                     .values(status="escalated", handed_off=True, updated_at=now()))
                 if claimed.rowcount:
                     db.add(Message(conversation_id=conv.id, reply_to=msg.id, role="assistant", escalated=True,
-                                   content="Передаю обращение оператору.", pending=True))
+                                   content=HANDOFF_MESSAGE, pending=True))
             msg.pending = False
             await db.commit()
             return True
@@ -91,17 +92,31 @@ async def process_one(app, conversation_id):
         if delivery_enabled and conv.status == expected_status:
             client = integrations(app, settings).jivo
             event_id = str(uuid5(NAMESPACE_URL, f"{conv.jivo_chat_id}/{msg.created_at}/{msg.id}"))
-            await db.commit()
-            try:
-                if msg.escalated:
-                    await client.invite_agent(conv.jivo_chat_id, conv.client_id, event_id)
-                else:
-                    await client.send_bot_message(conv.jivo_chat_id, conv.client_id, msg.content, event_id)
-            except UpstreamError as exc:
-                db.add(SystemLog(level="error", event="jivo.delivery_failed", details={"message_id": msg.id, "status": exc.status}))
+            note_id = str(uuid5(NAMESPACE_URL, event_id + "/BOT_MESSAGE")) if msg.escalated else event_id
+            text = HANDOFF_MESSAGE if msg.escalated else sanitize_chat_text(msg.content)
+            await deliver(db, conv, msg, "BOT_MESSAGE", note_id, client.send_bot_message, text)
+            if msg.escalated:
+                await db.refresh(msg, ["pending"])
+                if msg.pending:
+                    await deliver(db, conv, msg, "INVITE_AGENT", event_id, client.invite_agent)
         msg.pending = False
         await db.commit()
         return True
+
+
+async def deliver(db, conv, msg, event, event_id, send, *args):
+    await db.commit()
+    try:
+        status = await send(conv.jivo_chat_id, conv.client_id, *args, event_id)
+        outcome, level = "jivo.delivery_ok", "info"
+    except UpstreamError as exc:
+        status = exc.status
+        outcome, level = "jivo.delivery_failed", "error"
+    db.add(SystemLog(level=level, event=outcome, details={
+        "conversation_id": conv.id, "jivo_chat_id": conv.jivo_chat_id, "message_id": msg.id,
+        "jivo_event": event, "event_id": event_id, "status": status,
+    }))
+    await db.commit()
 
 
 async def drain_chat(app, conversation_id, lock):

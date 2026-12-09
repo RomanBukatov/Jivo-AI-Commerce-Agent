@@ -207,6 +207,12 @@ const types: Record<string, string> = {
   glm: "GLM",
   openai_compatible: "Совместимый API",
 };
+const providerDefaults: Record<string, { model: string; base_url: string }> = {
+  openai: { model: "gpt-6-luna", base_url: "https://api.openai.com/v1" },
+  anthropic: { model: "claude-haiku-5-5", base_url: "https://api.anthropic.com/v1" },
+  glm: { model: "glm-5.3-flash", base_url: "https://open.bigmodel.cn/api/paas/v4" },
+  deepseek: { model: "deepseek-chat", base_url: "https://api.deepseek.com/v1" },
+};
 export function Models() {
   const s = useData<Settings>("/settings"),
     p = useData<Provider[]>("/providers");
@@ -224,8 +230,10 @@ export function Models() {
 }
 function ProviderForm({ initial }: { initial: Provider[] }) {
   const [rows, setRows] = useState(initial),
+    [savedRows, setSavedRows] = useState(initial),
     [kind, setKind] = useState("openai"),
     [health, setHealth] = useState<Record<number, string>>({}),
+    [models, setModels] = useState<Record<number, string[]>>({}),
     action = useAction();
   function change(i: number, patch: Partial<Provider>) {
     setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
@@ -241,6 +249,12 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
       "PUT",
       rows.map((p, i) => ({ ...p, priority: i + 1 })),
     );
+    setModels((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => {
+      const before = savedRows.find((row) => row.id === Number(id));
+      const after = rows.find((row) => row.id === Number(id));
+      return before && after && before.base_url === after.base_url && before.api_key === after.api_key;
+    })));
+    setSavedRows(saved);
     setRows(saved);
     return saved;
   }
@@ -293,8 +307,8 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
                   {
                     name: types[kind],
                     provider_type: kind,
-                    model: "",
-                    base_url: "",
+                    model: providerDefaults[kind]?.model ?? "",
+                    base_url: providerDefaults[kind]?.base_url ?? "",
                     api_key: "",
                     priority: rows.length + 1,
                     enabled: true,
@@ -309,7 +323,12 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
             </button>
           </div>
         </div>
-        {rows.map((p, i) => (
+        {rows.map((p, i) => {
+          const saved = savedRows.find((row) => row.id === p.id);
+          const canLoad = saved && p.base_url === saved.base_url && p.api_key === saved.api_key;
+          const modelList = canLoad && p.id ? models[p.id] : undefined;
+          const listId = "provider-models-" + p.id;
+          return (
           <section className="panel provider" key={p.id ?? "new" + i}>
             <div className="panel-head">
               <div>
@@ -326,7 +345,6 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
               {(
                 [
                   ["name", "Название", "text"],
-                  ["model", "Модель", "text"],
                   ["base_url", "Базовый адрес", "url"],
                   ["api_key", "Ключ доступа", "password"],
                 ] as const
@@ -341,6 +359,36 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
                   />
                 </label>
               ))}
+              <div className="model-field">
+                <label>
+                  Модель
+                  <input
+                    required
+                    value={p.model}
+                    list={modelList ? listId : undefined}
+                    onChange={(e) => change(i, { model: e.target.value })}
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={!canLoad}
+                  title={!canLoad ? "Сначала сохраните адрес и ключ провайдера" : undefined}
+                  onClick={() => action.run(async () => {
+                    const list = await api<string[]>("/providers/" + p.id + "/models");
+                    setModels((previous) => ({ ...previous, [p.id!]: list }));
+                    return list.length
+                      ? `Моделей в списке «${p.name}» — ${list.length}.`
+                      : "Провайдер вернул пустой список моделей.";
+                  })}
+                >
+                  Загрузить модели
+                </button>
+                {modelList && (
+                  <datalist id={listId}>
+                    {modelList.map((id) => <option key={id} value={id} />)}
+                  </datalist>
+                )}
+              </div>
             </div>
             <div className="toolbar">
               <button type="button" disabled={!i} onClick={() => move(i, -1)}>
@@ -390,7 +438,8 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
             </div>
             {p.id && health[p.id] && <p role="status">{health[p.id]}</p>}
           </section>
-        ))}
+          );
+        })}
         <button className="primary">
           <Save size={16} />
           Сохранить очередь

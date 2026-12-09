@@ -26,7 +26,9 @@ TOOLS = {
 TOOL_GUIDANCE = (
     "Для вопросов о товаре сначала вызови search_catalog и дождись результата. Затем используй его id для инструкции "
     "и аналогов. При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
-    "Об отсутствии подтверждённых аналогов сообщай после проверки find_product_analogs."
+    "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
+    "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
+    "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
 )
 
 
@@ -101,6 +103,15 @@ def include_cdek_status(text, trace):
     return text
 
 
+def analogs_for_model(products):
+    groups = {"same_active_ingredient": [], "different_packaging_or_dosage": [], "related_products_not_substitutes": []}
+    group_by_basis = {"active_ingredient": "same_active_ingredient", "same_product_variant": "different_packaging_or_dosage"}
+    for product in products:
+        group = group_by_basis.get(product["match_basis"], "related_products_not_substitutes")
+        groups[group].append(product)
+    return groups
+
+
 async def handle_user_message(app, db, user):
     start = monotonic()
     conv = await db.get(Conversation, user.conversation_id)
@@ -151,7 +162,8 @@ async def handle_user_message(app, db, user):
                 escalated = result.get("transferred", False)
                 text = "Передаю обращение оператору." if escalated else "Сейчас перевод на оператора недоступен."
                 break
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+            model_result = analogs_for_model(result) if name == "find_product_analogs" and isinstance(result, list) else result
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(model_result, ensure_ascii=False)})
         if text:
             break
     if not text:

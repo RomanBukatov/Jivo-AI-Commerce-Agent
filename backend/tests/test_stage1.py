@@ -12,7 +12,7 @@ from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
 from backend.app.main import create_app
 from backend.app.models import Settings, SystemLog
-from backend.app.services.agent_service import integrations
+from backend.app.services.agent_service import analogs_for_model, integrations
 
 API = "/api/v1"
 HOST = "https://fixture.invalid"
@@ -191,6 +191,8 @@ async def test_cscart_instruction_seo_and_analog_evidence(env):
         analogs = await client.get_product_analogs(7)
         assert [(p["id"], p["match_basis"]) for p in analogs] == [
             (9, "active_ingredient"), (10, "category"), (8, "same_product_variant")]
+        assert {group: [row["id"] for row in products] for group, products in analogs_for_model(analogs).items()} == {
+            "same_active_ingredient": [9], "different_packaging_or_dosage": [8], "related_products_not_substitutes": [10]}
 
 
 @pytest.mark.parametrize("destination", ["/api/products/7/", "https://other.invalid/api/products/7/", "http://fixture.invalid/api/products/7/"])

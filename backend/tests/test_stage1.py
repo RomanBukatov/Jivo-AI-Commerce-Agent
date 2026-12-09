@@ -4,8 +4,11 @@ from secrets import token_urlsafe
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import select, text
 
+from backend.app.clients.base import UpstreamError
+from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
 from backend.app.main import create_app
 from backend.app.models import Settings, SystemLog
@@ -49,7 +52,7 @@ class External:
             if isinstance(answer, int):
                 return httpx.Response(answer)
             data = answer
-        elif path == "/api/products":
+        elif path == "/api/products/":
             data = {"products": [PRODUCT, {**PRODUCT, "product_id": "8"}]}
         elif path == "/api/products/7":
             data = PRODUCT
@@ -115,6 +118,7 @@ async def test_catalog_cache_retry_and_analogs(env):
     _, ext, clients, _ = env
     ext.failures = [429, 503]
     assert (await clients.cscart.search_products("DEMO-7"))[0]["price"] == "120.00"
+    assert {req.url.path for req in ext.requests} == {"/api/products/"}
     assert ext.requests[-1].url.params["pcode_from_q"] == "Y"
     await clients.cscart.search_products("DEMO-7")
     assert len(ext.requests) == 3
@@ -122,6 +126,31 @@ async def test_catalog_cache_retry_and_analogs(env):
     assert card["instruction"] == "Инструкция из карточки" and card["composition"] == "Компонент"
     assert [p["id"] for p in await clients.cscart.get_product_analogs(7)] == [8]
     assert len([r for r in ext.requests if r.url.path == "/api/products/7"]) == 1
+
+
+@pytest.mark.parametrize("destination", ["/api/products/7/", "https://other.invalid/api/products/7/", "http://fixture.invalid/api/products/7/"])
+async def test_cscart_get_redirect(env, destination):
+    _, _, clients, _ = env
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        if request.url.path == "/api/products/7":
+            return httpx.Response(301, headers={"location": destination})
+        if request.url.path == "/api/products/7/":
+            return httpx.Response(302, headers={"location": "../8"})
+        return httpx.Response(200, json={**PRODUCT, "product_id": "8"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), follow_redirects=True) as http:
+        cscart = CSCartClient(http, clients.cscart.s)
+        if destination.startswith("/"):
+            assert (await cscart.get_product(7))["id"] == 8
+            assert [req.url.path for req in requests] == ["/api/products/7", "/api/products/7/", "/api/products/8"]
+            assert all(req.method == "GET" and req.headers["authorization"] == requests[0].headers["authorization"] for req in requests)
+        else:
+            with pytest.raises(UpstreamError, match="CSCartClient") as exc:
+                await cscart.get_product(7)
+            assert exc.value.status == 301 and len(requests) == 1
 
 
 async def test_crm_filters_reference_and_courier(env):
@@ -225,6 +254,34 @@ async def test_webhook_duplicates_and_transfer(env):
     assert [m["role"] for m in history] == ["user", "assistant"]
 
 
+@pytest.mark.parametrize("escalation,endpoint", [(True, HOST + "/bot/channel"), (False, HOST + "/bot/channel"), (True, "")])
+async def test_jivo_webhook_alias_when_paused(env, escalation, endpoint):
+    api, ext, _, app = env
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    app.state.config.jivo_webhook_token = SecretStr(token + "/channel")
+    response = await api.put(API + "/settings", json={"bot_enabled": False, "escalation_enabled": escalation,
+                             "jivo_endpoint_url": endpoint, "jivo_bot_token": ""})
+    assert response.status_code == 200
+    payload = event("CLIENT_MESSAGE")
+    url = "/jivo/webhook"
+    for params in ({}, {"secret": "wrong/channel"}, [("secret", token), ("secret", token)]):
+        assert (await api.post(url, params=params, json=payload)).status_code == 401
+    for supplied in (token, token + "/channel"):
+        reply = await api.post(url, params={"secret": supplied}, json=payload)
+        assert reply.status_code == 200 and reply.json() == {"ok": True}
+
+    conv = (await api.get(API + "/conversations")).json()[0]
+    if escalation and endpoint:
+        await wait_until(lambda: ext.sent)
+        await wait_until(lambda: not app.state.background_tasks)
+        assert [message["event"] for message in ext.sent] == ["INVITE_AGENT"]
+        assert [str(req.url) for req in ext.requests] == [endpoint]
+        conv = (await api.get(API + "/conversations")).json()[0]
+        assert conv["status"] == "escalated"
+    else:
+        assert conv["status"] == "active" and not ext.requests
+
+
 @pytest.mark.parametrize("kind,status", [("AGENT_JOINED", "escalated"), ("CHAT_CLOSED", "closed")])
 async def test_operator_interrupts_inflight_turn(env, kind, status):
     api, ext, _, app = env
@@ -259,7 +316,9 @@ async def test_admin_roundtrip_and_checks(env):
     assert (await api.post("/webhooks/jivo", json=event("CLIENT_MESSAGE"))).status_code == 401
     assert (await api.put(API + "/settings", json={"history_limit": 0})).status_code == 422
     assert (await api.put(API + "/settings", json={"bot_enabled": False})).status_code == 200
-    assert (await playground(api))["reply"] is None
+    await provider(api)
+    ext.llm = [call("search_catalog", query="Образец"), reply("Образец в наличии")]
+    assert (await playground(api))["reply"] == "Образец в наличии"
 
 
 async def test_production_closed_and_retention(tmp_path):

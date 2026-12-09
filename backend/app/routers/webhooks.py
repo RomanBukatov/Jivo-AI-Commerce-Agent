@@ -16,14 +16,21 @@ router = APIRouter()
 
 
 @router.post("/webhooks/jivo")
-@router.post("/webhooks/jivo/{token}")
+@router.post("/webhooks/jivo/{token:path}")
+@router.post("/jivo/webhook")
 async def webhook(request: Request, token: str = "", db=Depends(session)):
     settings = await db.get(Settings, 1)
     secret = request.app.state.config.jivo_webhook_token.get_secret_value() or settings.jivo_bot_token
-    supplied = request.query_params.getlist("token")
-    if len(supplied) > 1 or (token and supplied and token != supplied[0]):
-        raise HTTPException(401)
-    verify(token or (supplied[0] if supplied else ""), secret)
+    if request.scope["route"].path == "/jivo/webhook":
+        supplied = request.query_params.getlist("secret")
+        if len(supplied) != 1:
+            raise HTTPException(401)
+        verify(supplied[0].partition("/")[0], secret.partition("/")[0])
+    else:
+        supplied = request.query_params.getlist("token")
+        if len(supplied) > 1 or (token and supplied and token != supplied[0]):
+            raise HTTPException(401)
+        verify(token or (supplied[0] if supplied else ""), secret)
     try:
         e = JivoClient.parse(await request.json())
     except (KeyError, TypeError, AttributeError, ValueError):
@@ -39,8 +46,9 @@ async def webhook(request: Request, token: str = "", db=Depends(session)):
     conv = await db.scalar(select(Conversation).where(Conversation.jivo_chat_id == e["chat_id"]))
     if event == "CLIENT_MESSAGE":
         external_id = f'{len(e["chat_id"])}:{e["chat_id"]}:{e["message_id"]}'
+        can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
         await db.execute(insert(Message).values(conversation_id=conv.id, role="user", content=e["text"],
-                         pending=conv.status == "active" and settings.bot_enabled, external_message_id=external_id)
+                         pending=conv.status == "active" and (settings.bot_enabled or can_handoff), external_message_id=external_id)
                          .on_conflict_do_nothing(index_elements=["external_message_id"]))
     else:
         if event == "AGENT_JOINED":
@@ -61,12 +69,26 @@ async def process_one(app, conversation_id):
         msg = await db.scalar(query)
         if not msg:
             return False
-        if msg.role == "user":
-            await handle_user_message(app, db, msg)
-            return True
         settings = await db.get(Settings, 1)
         conv = await db.get(Conversation, msg.conversation_id)
-        if settings.bot_enabled and conv.status == ("escalated" if msg.escalated else "active"):
+        can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
+        if msg.role == "user":
+            if settings.bot_enabled:
+                await handle_user_message(app, db, msg)
+                return True
+            if can_handoff:
+                claimed = await db.execute(update(Conversation)
+                    .where(Conversation.id == conv.id, Conversation.status == "active")
+                    .values(status="escalated", handed_off=True, updated_at=now()))
+                if claimed.rowcount:
+                    db.add(Message(conversation_id=conv.id, reply_to=msg.id, role="assistant", escalated=True,
+                                   content="Передаю обращение оператору.", pending=True))
+            msg.pending = False
+            await db.commit()
+            return True
+        delivery_enabled = can_handoff if msg.escalated else settings.bot_enabled
+        expected_status = "escalated" if msg.escalated else "active"
+        if delivery_enabled and conv.status == expected_status:
             client = integrations(app, settings).jivo
             event_id = str(uuid5(NAMESPACE_URL, f"{conv.jivo_chat_id}/{msg.created_at}/{msg.id}"))
             await db.commit()

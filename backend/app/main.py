@@ -16,7 +16,7 @@ from .routers import admin_api, webhooks
 
 class WebhookAccessFilter(logging.Filter):
     def filter(self, record):
-        if "/webhooks/jivo" in record.getMessage():
+        if any(path in record.getMessage() for path in ("/webhooks/jivo", "/jivo/webhook")):
             return False
         args = record.args
         return not (isinstance(args, tuple) and len(args) == 5 and args[1:3] == ("GET", "/health") and args[4] == 200)

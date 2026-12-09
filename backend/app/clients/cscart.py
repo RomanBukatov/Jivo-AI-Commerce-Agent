@@ -1,6 +1,8 @@
 from html.parser import HTMLParser
 
-from .base import Client, values
+import httpx
+
+from .base import Client, UpstreamError, values
 
 
 class PlainText(HTMLParser):
@@ -30,12 +32,29 @@ def clean(value):
 
 class CSCartClient(Client):
     async def _get(self, path, **params):
-        url = self.s.cscart_url.rstrip("/") + "/api/" + path
-        response = await self.request("GET", url, auth=(self.s.cscart_email, self.s.cscart_api_key), params=params)
-        return response.json()
+        url = httpx.URL(self.s.cscart_url.rstrip("/") + "/api/" + path)
+        if params:
+            url = url.copy_merge_params(params)
+        auth = (self.s.cscart_email, self.s.cscart_api_key)
+        redirects = (301, 302)
+        for _ in range(4):
+            response = await self.request("GET", str(url), auth=auth, follow_redirects=False, accept_statuses=redirects)
+            if response.status_code not in redirects:
+                return response.json()
+            location = response.headers.get("location")
+            if not location:
+                break
+            try:
+                target = url.join(location)
+            except (httpx.InvalidURL, ValueError):
+                break
+            if target.scheme != "https" or target.host != url.host or target.port != url.port or target.userinfo:
+                break
+            url = target
+        raise UpstreamError(type(self).__name__, response.status_code)
 
     async def check_connection(self):
-        await self._get("products", items_per_page=1)
+        await self._get("products/", items_per_page=1)
         return True
 
     def summary(self, p):
@@ -46,7 +65,7 @@ class CSCartClient(Client):
 
     async def search_products(self, query: str, limit: int = 8):
         async def fetch():
-            data = await self._get("products", q=query, pname="Y", pcode_from_q="Y", status="A", items_per_page=limit)
+            data = await self._get("products/", q=query, pname="Y", pcode_from_q="Y", status="A", items_per_page=limit)
             return [self.summary(p) for p in data["products"][:limit]]
         return await self.cached(("search", query, limit), fetch)
 
@@ -86,7 +105,7 @@ class CSCartClient(Client):
         for params, basis in filters:
             if len(results) >= limit:
                 break
-            data = await self._get("products", **params, status="A", amount_from=1, items_per_page=limit + 1)
+            data = await self._get("products/", **params, status="A", amount_from=1, items_per_page=limit + 1)
             for p in data["products"]:
                 if "features_hash" in params:
                     if int(p["product_id"]) == product_id:

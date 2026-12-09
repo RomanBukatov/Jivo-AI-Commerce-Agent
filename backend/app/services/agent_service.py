@@ -65,7 +65,8 @@ async def handle_user_message(app, db, user):
     start = monotonic()
     conv = await db.get(Conversation, user.conversation_id)
     settings = await db.get(Settings, 1)
-    if conv.status != "active" or not settings.bot_enabled:
+    is_jivo = conv.source == "jivo"
+    if conv.status != "active" or (is_jivo and not settings.bot_enabled):
         user.pending = False
         await db.commit()
         return None
@@ -120,10 +121,10 @@ async def handle_user_message(app, db, user):
     changes = {"updated_at": now()}
     if escalated:
         changes.update(status="escalated", handed_off=True)
-    claimed = await db.execute(update(Conversation).where(
-        Conversation.id == conv.id, Conversation.status == "active",
-        select(Settings.bot_enabled).where(Settings.id == 1).scalar_subquery(),
-    ).values(**changes).execution_options(synchronize_session=False))
+    claim = update(Conversation).where(Conversation.id == conv.id, Conversation.status == "active")
+    if is_jivo:
+        claim = claim.where(select(Settings.bot_enabled).where(Settings.id == 1).scalar_subquery())
+    claimed = await db.execute(claim.values(**changes).execution_options(synchronize_session=False))
     user.pending = False
     await db.refresh(conv)
     if not claimed.rowcount:
@@ -131,7 +132,7 @@ async def handle_user_message(app, db, user):
         return None
     answer = Message(conversation_id=conv.id, reply_to=user.id, role="assistant", content=text, provider_used=provider, model_used=model,
                      latency_ms=round((monotonic()-start)*1000), tool_calls_json=trace, escalated=escalated,
-                     pending=conv.source == "jivo")
+                     pending=is_jivo)
     db.add(answer)
     await db.commit()
     return answer

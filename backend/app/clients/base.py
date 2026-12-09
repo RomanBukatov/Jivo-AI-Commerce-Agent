@@ -27,7 +27,7 @@ class Client:
         self.cache[key] = monotonic() + 420, value
         return value
 
-    async def request(self, method, url, **kwargs):
+    async def request(self, method, url, *, accept_statuses=(), **kwargs):
         service = type(self).__name__
         if not url.startswith("https://"):
             raise UpstreamError(service)
@@ -42,7 +42,7 @@ class Client:
                 "service": service, "status": status, "attempt": attempt + 1,
                 "latency_ms": round((monotonic() - start) * 1000),
             })
-            if 200 <= status < 300:
+            if 200 <= status < 300 or status in accept_statuses:
                 return response
             if attempt == 2 or (status and status != 429 and status < 500):
                 raise UpstreamError(service, status)

@@ -29,10 +29,13 @@ class JivoClient(Client):
                 "message_id": message_id}
 
     def endpoint(self):
-        return self.s.jivo_endpoint_url.rstrip("/") + "/" + quote(self.s.jivo_bot_token, safe="")
+        url = self.s.jivo_endpoint_url.rstrip("/")
+        if self.s.jivo_bot_token:
+            return url + "/" + quote(self.s.jivo_bot_token, safe="")
+        return url
 
     async def check_connection(self):
-        if not self.s.jivo_bot_token:
+        if not self.s.jivo_endpoint_url:
             raise UpstreamError("JivoClient")
         try:
             await self.request("HEAD", self.endpoint())

@@ -1,7 +1,7 @@
 import re
 from html.parser import HTMLParser
 from itertools import takewhile
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -104,6 +104,11 @@ class CSCartClient(Client):
         slug = str(p.get("seo_name") or "").strip().strip("/")
         url = f"{base}/{quote(slug, safe='')}/" if slug and slug not in (".", "..") else (
             f"{base}/index.php?dispatch=products.view&product_id={pid}")
+        if slug and p.get("url"):
+            storefront_url = str(p["url"])
+            target = urlsplit(storefront_url)
+            if target.scheme == "https" and target.netloc == urlsplit(base).netloc and not target.query:
+                url = storefront_url
         return {"id": pid, "code": p.get("product_code"), "name": clean(p.get("product")),
                 "price": p.get("price"), "amount": p.get("amount"), "status": p.get("status"),
                 "url": url}
@@ -125,7 +130,8 @@ class CSCartClient(Client):
             return words <= title | code
 
         async def fetch():
-            common = {"pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y", "match": "all", "status": "A"}
+            common = {"pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y", "match": "all", "status": "A",
+                      "get_frontend_urls": "Y"}
             for term in dict.fromkeys((normalized, reduced)):
                 data = await self._get("products/", q=term, pcode="Y", items_per_page=limit, **common)
                 products = [self.summary(p) for p in data["products"]]
@@ -145,6 +151,13 @@ class CSCartClient(Client):
     async def get_product(self, product_id: int):
         async def fetch():
             p = await self._get(f"products/{product_id}")
+            if p.get("seo_name") and not p.get("url"):
+                try:
+                    data = await self._get("products/", pid=product_id, get_frontend_urls="Y", items_per_page=1)
+                except UpstreamError:
+                    data = {}
+                row = next((item for item in data.get("products", []) if str(item.get("product_id")) == str(product_id)), {})
+                p = {**p, "url": row.get("url")}
             features = []
             for f in values(p.get("product_features")):
                 selected = next((v.get("variant") for v in values(f.get("variants"))
@@ -199,7 +212,8 @@ class CSCartClient(Client):
         if card["categories"]:
             filters.append(({"cid": next(iter(values(card["categories"])))}, "category"))
         for params, basis in filters:
-            data = await self._get("products/", **params, status="A", amount_from=1, items_per_page=max(25, limit + 1))
+            data = await self._get("products/", **params, status="A", amount_from=1, get_frontend_urls="Y",
+                                   items_per_page=max(25, limit + 1))
             for p in data["products"]:
                 item = self.summary(p)
                 if item["id"] == product_id or item["id"] in results or not available(item):

@@ -173,6 +173,10 @@ async def test_cscart_instruction_seo_and_analog_evidence(env):
 
     def upstream(request):
         if request.url.path == "/api/products/":
+            if request.url.params.get("pid"):
+                assert request.url.params["get_frontend_urls"] == "Y"
+                product = cards[request.url.params["pid"]]
+                return httpx.Response(200, json={"products": [{**product, "url": HOST + "/primer-5-4.html"}]})
             rows = [original, variant, analog, similar_category, sold_out]
             return httpx.Response(200, json={"products": rows})
         return httpx.Response(200, json=cards[request.url.path.rsplit("/", 1)[-1]])
@@ -183,7 +187,7 @@ async def test_cscart_instruction_seo_and_analog_evidence(env):
         assert card["description"] == "Инструкция из карточки"
         assert card["instruction"] == "Официальная инструкция."
         assert card["composition"] == "Компонент"
-        assert card["url"] == HOST + "/primer-5-4/"
+        assert card["url"] == HOST + "/primer-5-4.html"
         analogs = await client.get_product_analogs(7)
         assert [(p["id"], p["match_basis"]) for p in analogs] == [
             (9, "active_ingredient"), (10, "category"), (8, "same_product_variant")]
@@ -294,7 +298,7 @@ async def test_cdek_tracking_fallback_by_order_number_in_playground(env, im_numb
     ext.crm_delivery = {"code": "store-delivery", "integrationCode": "sdek", "data": {}}
     ext.cdek_im_number = im_number
     await provider(api)
-    ext.llm = [call("get_order_status", order_number="demo"), reply("В пути")]
+    ext.llm = [call("get_order_status", order_number="demo"), reply("Заказ отправлен.")]
     response = await playground(api, "Где заказ demo?")
     order = response["tool_calls"][0]["result"][0]
     assert order["track_number"] == "12345"
@@ -302,6 +306,7 @@ async def test_cdek_tracking_fallback_by_order_number_in_playground(env, im_numb
     assert order["tracking"]["history"][0]["name"] == "В пути"
     assert order["cdek_tracking"] == {"status": "В пути", "delivery_point": "DEMO", "city": "Город",
                                       "address": "Тестовый ПВЗ", "planned_delivery_date": "2026-01-02"}
+    assert "«В пути»" in response["reply"] and order["tracking_url"] in response["reply"]
     assert [req.url.params["im_number"] for req in ext.requests if req.url.path == "/v2/orders"] == attempts
 
 

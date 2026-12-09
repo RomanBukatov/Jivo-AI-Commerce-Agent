@@ -20,7 +20,7 @@ def https_url(value):
 
 URL = Annotated[str, AfterValidator(https_url)]
 Text = Annotated[str, Field(min_length=1, max_length=1000)]
-ProductId = Annotated[int, Field(gt=0)]
+ProductId = Annotated[int, Field(gt=0, description="Числовой id товара из уже полученного результата search_catalog.")]
 
 
 class Schema(BaseModel):

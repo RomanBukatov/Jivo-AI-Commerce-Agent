@@ -16,12 +16,18 @@ from .llm_router import LLMRouter, ProvidersUnavailable
 
 TOOLS = {
     "search_catalog": (schemas.Catalog, "Поиск товаров по названию или артикулу. Если поиск с дозировкой пуст, повтори только по названию и проверь дозировку в найденных карточках."),
-    "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки товара."),
-    "find_product_analogs": (schemas.Product, "Товары в наличии с основанием подбора match_basis. same_product_variant — другая фасовка или дозировка того же товара. category, indication и related не подтверждают взаимозаменяемость. Сообщи, если подтверждённых аналогов нет."),
+    "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки. Для вызова сначала получи id из search_catalog."),
+    "find_product_analogs": (schemas.Product, "Товары в наличии с основанием подбора match_basis. Сначала дождись результата search_catalog и используй фактический id подходящего товара. same_product_variant — другая фасовка или дозировка. category, indication и related не подтверждают взаимозаменяемость."),
     "get_order_status": (schemas.Order, "Найти заказ по номеру или телефону, проверить доставку и курьера. Для СДЭК сообщи статус из cdek_tracking и tracking_url, если они есть."),
     "track_cdek": (schemas.Track, "Статус отправления СДЭК по трек-номеру."),
     "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных."),
 }
+
+TOOL_GUIDANCE = (
+    "Для вопросов о товаре сначала вызови search_catalog и дождись результата. Затем используй его id для инструкции "
+    "и аналогов. При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
+    "Об отсутствии подтверждённых аналогов сообщай после проверки find_product_analogs."
+)
 
 
 class Integrations:
@@ -75,6 +81,26 @@ async def execute(clients, name, args, settings):
     return await methods[name](**args)
 
 
+def include_cdek_status(text, trace):
+    for call in trace:
+        if call["name"] != "get_order_status" or not isinstance(call["result"], list):
+            continue
+        for order in call["result"]:
+            tracking = order.get("cdek_tracking") or {}
+            status = tracking.get("status")
+            url = order.get("tracking_url")
+            if order.get("delivery_type") != "СДЭК" or not status or not url:
+                continue
+            details = []
+            if status.casefold() not in text.casefold():
+                details.append(f"Статус СДЭК для заказа №{order['number']} — «{status}».")
+            if url not in text:
+                details.append(f"[Отследить заказ №{order['number']} в СДЭК]({url})")
+            if details:
+                text += "\n\n" + " ".join(details)
+    return text
+
+
 async def handle_user_message(app, db, user):
     start = monotonic()
     conv = await db.get(Conversation, user.conversation_id)
@@ -99,15 +125,16 @@ async def handle_user_message(app, db, user):
     escalated = False
     text = ""
     router = LLMRouter(app.state.http, db)
+    system = f"{settings.system_prompt}\n\n{TOOL_GUIDANCE}"
     for _ in range(5):
         try:
-            turn = await router.complete(providers, settings.system_prompt, messages, definitions, settings.temperature)
+            turn = await router.complete(providers, system, messages, definitions, settings.temperature)
         except ProvidersUnavailable:
             break
         provider, model = turn.provider, turn.model
         if not turn.calls:
             if any(t["result"] and "error" not in t["result"] for t in trace):
-                text = turn.text
+                text = include_cdek_status(turn.text, trace) if turn.text else ""
             break
         messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls})
         for call in turn.calls[:12]:

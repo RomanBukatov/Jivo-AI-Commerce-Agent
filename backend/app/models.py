@@ -29,6 +29,7 @@ class Settings(Base):
     cdek_client_id: Mapped[str] = mapped_column(default="")
     cdek_client_secret: Mapped[str] = mapped_column(default="")
     system_prompt: Mapped[str] = mapped_column(default=DEFAULT_PROMPT)
+    knowledge_base: Mapped[str] = mapped_column(default="", server_default="")
     temperature: Mapped[float] = mapped_column(default=0.2)
     history_limit: Mapped[int] = mapped_column(default=20)
     bot_enabled: Mapped[bool] = mapped_column(default=True)

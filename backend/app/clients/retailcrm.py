@@ -1,8 +1,20 @@
 import re
 from urllib.parse import quote
 
-from .base import Client, values
+from .base import Client, UpstreamError, values
 from .cdek import tracking_url
+
+
+DELIVERY_TYPES = {
+    "self-delivery": ("self_delivery", "Самовывоз"),
+    "pickup": ("self_delivery", "Самовывоз"),
+    "sdek": ("cdek", "СДЭК"),
+    "cdek": ("cdek", "СДЭК"),
+    "russian-post": ("russian_post", "Почта России"),
+    "pochta": ("russian_post", "Почта России"),
+    "post": ("russian_post", "Почта России"),
+    "courier": ("courier", "Курьерская доставка"),
+}
 
 
 def normalize_phone(value):
@@ -22,7 +34,9 @@ class RetailCRMClient(Client):
 
     async def reference(self, name):
         async def fetch():
-            return (await self._get("reference/" + name))[name]
+            key = "deliveryTypes" if name == "delivery-types" else name
+            payload = await self._get("reference/" + name)
+            return payload[key] if key in payload else payload[name]
         return await self.cached(name, fetch)
 
     async def check_connection(self):
@@ -42,6 +56,10 @@ class RetailCRMClient(Client):
             params["filter[sites][]"] = site
         orders = (await self._get("orders", params))["orders"]
         statuses = await self.reference("statuses")
+        try:
+            types = {item["code"]: item for item in values(await self.reference("delivery-types"))}
+        except (UpstreamError, KeyError):
+            types = {}
         result = []
         for order in orders:
             if order_number and str(order.get("number")) != order_number:
@@ -51,22 +69,22 @@ class RetailCRMClient(Client):
             delivery = order.get("delivery") or {}
             data = delivery.get("data") or {}
             method = delivery.get("code") or ""
-            carrier = " ".join(str(part or "") for part in (method, delivery.get("name"), delivery.get("integrationCode"),
-                                                               data.get("deliveryService"))).casefold()
+            reference = types.get(method, {})
+            category, kind = "other", reference.get("name") or delivery.get("name") or "Способ доставки не указан"
+            for code in (method, delivery.get("integrationCode"), reference.get("integrationCode"), data.get("deliveryService")):
+                if str(code).strip().casefold() in DELIVERY_TYPES:
+                    category, kind = DELIVERY_TYPES[str(code).strip().casefold()]
+                    break
             track = data.get("trackNumber") or data.get("track_number")
-            kind, link = "Курьер", None
-            if any(x in carrier for x in ("сдэк", "cdek", "sdek")):
-                kind = "СДЭК"
-                if track:
-                    link = tracking_url(track)
-            elif any(x in carrier for x in ("почт", "post", "pochta")):
-                kind = "Почта"
-                if track:
-                    link = "https://www.pochta.ru/tracking#" + quote(str(track), safe="")
+            link = None
+            if track and category == "cdek":
+                link = tracking_url(track)
+            elif track and category == "russian_post":
+                link = "https://www.pochta.ru/tracking#" + quote(str(track), safe="")
             status = next((s.get("name") for s in values(statuses) if s.get("code") == order.get("status")), order.get("status"))
             courier = None
             cid = data.get("courierId") or delivery.get("courierId")
-            if cid:
+            if cid and category == "courier":
                 couriers = await self.reference("couriers")
                 person = next((c for c in values(couriers) if str(c.get("id")) == str(cid)), {})
                 courier = {"name": person.get("name") or " ".join(filter(None, (person.get("firstName"), person.get("lastName")))),
@@ -74,6 +92,7 @@ class RetailCRMClient(Client):
             items = [{"name": i.get("productName") or (i.get("offer") or {}).get("name"), "quantity": i.get("quantity")}
                      for i in order.get("items", [])]
             result.append({"id": order.get("id"), "number": order.get("number"), "status": status, "items": items, "delivery_method": method,
-                           "delivery_type": kind, "city": (delivery.get("address") or {}).get("city"),
-                           "courier": courier, "track_number": track, "tracking_url": link})
+                           "delivery_type": kind, "delivery_category": category, "total": order.get("totalSumm"),
+                           "city": (delivery.get("address") or {}).get("city") if category in {"cdek", "russian_post"} else None,
+                           "courier": courier, "track_number": track if link else None, "tracking_url": link})
         return result

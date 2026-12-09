@@ -11,7 +11,7 @@ from ..database import session
 from ..models import Conversation, Message, Settings, SystemLog, now
 from ..security import verify
 from ..services.agent_service import handle_user_message, integrations
-from ..services.chat_text import HANDOFF_MESSAGE, is_start_command, sanitize_chat_text
+from ..services.chat_text import HANDOFF_MESSAGE, sanitize_chat_text
 
 router = APIRouter()
 
@@ -75,9 +75,20 @@ async def process_one(app, conversation_id):
         can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
         if msg.role == "user":
             if settings.bot_enabled:
-                await handle_user_message(app, db, msg)
+                pending_users = (await db.scalars(select(Message).where(
+                    Message.conversation_id == conv.id, Message.role == "user", Message.pending,
+                ).order_by(Message.id))).all()
+                if not pending_users:
+                    return True
+                latest = pending_users[-1]
+                delay = app.state.config.jivo_debounce_seconds - (now() - latest.created_at).total_seconds()
+                if delay > 0:
+                    await db.commit()
+                    await asyncio.sleep(delay)
+                    return True
+                await handle_user_message(app, db, latest, batch=pending_users)
                 return True
-            if can_handoff and not is_start_command(msg.content):
+            if can_handoff:
                 claimed = await db.execute(update(Conversation)
                     .where(Conversation.id == conv.id, Conversation.status == "active")
                     .values(status="escalated", handed_off=True, updated_at=now()))

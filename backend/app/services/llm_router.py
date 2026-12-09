@@ -152,11 +152,15 @@ class LLMRouter:
                 response.raise_for_status()
                 data = response.json()
                 if native:
+                    if data.get("stop_reason") == "max_tokens":
+                        raise ValueError("truncated completion")
                     blocks = data["content"]
                     text = " ".join(b["text"] for b in blocks if b["type"] == "text")
                     calls = [function_call(b["id"], b["name"], json.dumps(b["input"]))
                              for b in blocks if b["type"] == "tool_use"]
                 elif responses:
+                    if data.get("status") == "incomplete":
+                        raise ValueError("incomplete response")
                     items = data["output"]
                     text = " ".join(part["text"] for item in items if item["type"] == "message"
                                     for part in item["content"] if part["type"] == "output_text")
@@ -164,7 +168,10 @@ class LLMRouter:
                              for item in items if item["type"] == "function_call"]
                     response_items = (p.id, p.model, items)
                 else:
-                    msg = data["choices"][0]["message"]
+                    choice = data["choices"][0]
+                    if choice.get("finish_reason") == "length":
+                        raise ValueError("truncated completion")
+                    msg = choice["message"]
                     text, calls = msg.get("content") or "", msg.get("tool_calls") or []
                 if not isinstance(text, str) or not isinstance(calls, list) or len(calls) > 12:
                     raise ValueError("invalid completion")

@@ -35,6 +35,11 @@ def clean(value):
 
 SEARCH_WORD = re.compile(r"\d+(?:\.\d+)+|[^\W_]+(?:[-_/][^\W_]+)*")
 SEARCH_NOISE = {"мг", "мл", "таб", "таблетки", "таблеток", "шт", "уп", "упаковка"}
+QUERY_STOP_WORDS = SEARCH_NOISE | set(
+    "оригинал оригинальный оригинальная оригинальное оригинальные подделка подделки капли от для "
+    "собак собаки кошек кошки клещей блох глистов купить наличие наличии цена упаковку пачка пачек "
+    "подскажите есть ли можно пожалуйста здравствуйте".split()
+)
 FEATURE_BASES = {
     "мнн": "active_ingredient", "действующее вещество": "active_ingredient", "активное вещество": "active_ingredient",
     "состав": "composition", "назначение": "indication", "показания": "indication",
@@ -114,39 +119,40 @@ class CSCartClient(Client):
                 "url": url}
 
     async def search_products(self, query: str, limit: int = 8):
-        normalized = " ".join(search_words(query))
-        without_audience = re.sub(r"\bдля (?:собак|кошек)\b", "", normalized, flags=re.IGNORECASE)
-        significant = [word for word in without_audience.split() if word.casefold() not in SEARCH_NOISE]
+        original = search_words(query.casefold())
+        significant = [word for word in original if word not in QUERY_STOP_WORDS]
         if not significant or limit <= 0:
             return []
         reduced = " ".join(significant)
-        keyword = next((word for word in significant if word.isalpha()), significant[0])
-        required = {word.casefold() for word in significant}
-        numeric = {word for word in required if word.replace(".", "").isdecimal()}
+        numeric = {word for word in significant if word.replace(".", "").isdecimal()}
+        keywords = sorted(dict.fromkeys(word for word in significant if word not in numeric), key=len, reverse=True)
 
-        def matches(product, words):
-            title = set(search_words(product["name"].casefold()))
-            code = set(search_words(str(product["code"] or "").casefold()))
-            return words <= title | code
+        def product_words(product):
+            return set(search_words((product["name"] + " " + str(product["code"] or "")).casefold()))
+
+        def rank(product):
+            matched = len(set(original) & product_words(product))
+            return -matched, not available(product), str(product["code"] or "").casefold() != reduced
 
         async def fetch():
             common = {"pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y", "match": "all", "status": "A",
                       "get_frontend_urls": "Y"}
-            for term in dict.fromkeys((normalized, reduced)):
-                data = await self._get("products/", q=term, pcode="Y", items_per_page=limit, **common)
-                products = [self.summary(p) for p in data["products"]]
-                products = [p for p in products if matches(p, numeric)]
-                if products:
-                    return products[:limit]
-
-            # Some installations treat pcode as a literal SKU filter. pcode_from_q still searches SKUs.
-            data = await self._get("products/", q=keyword, items_per_page=max(50, limit), **common)
+            data = await self._get("products/", q=reduced, pcode="Y", items_per_page=max(50, limit), **common)
             products = [self.summary(p) for p in data["products"]]
-            products = [p for p in products if matches(p, required)]
-            products.sort(key=lambda p: (not available(p), str(p["code"] or "").casefold() != reduced.casefold(),
-                                         reduced.casefold() not in " ".join(search_words(p["name"].casefold()))))
-            return products[:limit]
-        return await self.cached(("search", normalized.casefold(), limit), fetch)
+            products = [p for p in products if numeric <= product_words(p)]
+            if products:
+                return sorted(products, key=rank)[:limit]
+
+            # pcode may be a literal SKU filter, so leave it out of the keyword fallback.
+            candidates = {}
+            for keyword in (keywords or significant)[:4]:
+                data = await self._get("products/", q=keyword, items_per_page=max(50, limit), **common)
+                for raw in data["products"]:
+                    product = self.summary(raw)
+                    if numeric | {keyword} <= product_words(product):
+                        candidates[product["id"]] = product
+            return sorted(candidates.values(), key=rank)[:limit]
+        return await self.cached(("search", tuple(original), limit), fetch)
 
     async def get_product(self, product_id: int):
         async def fetch():

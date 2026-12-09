@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import timedelta
 from secrets import token_urlsafe
 
 import httpx
@@ -11,7 +12,7 @@ from backend.app.clients.base import UpstreamError
 from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
 from backend.app.main import create_app
-from backend.app.models import Settings, SystemLog
+from backend.app.models import Conversation, Message, Settings, SystemLog, now
 from backend.app.services import agent_service
 from backend.app.services.agent_service import analogs_for_model, integrations
 from backend.app.services.chat_text import HANDOFF_MESSAGE, START_GREETING, sanitize_chat_text
@@ -64,7 +65,9 @@ class External:
             data = PRODUCT
         elif path == "/api/v5/orders":
             data = {"orders": [{"id": 7, "number": "demo", "status": "ready", "phone": "0000000000", "items": [{"quantity": 2, "productName": "Образец"}],
-                    "delivery": self.crm_delivery}]}
+                    "totalSumm": 240, "delivery": self.crm_delivery}]}
+        elif path.endswith("/reference/delivery-types"):
+            data = {"deliveryTypes": {"custom": {"code": "custom", "name": "Партнёрская доставка"}}}
         elif path.endswith("/reference/statuses"):
             data = {"statuses": {"ready": {"code": "ready", "name": "Готов"}}}
         elif path.endswith("/reference/couriers"):
@@ -93,7 +96,7 @@ class External:
 async def env(tmp_path):
     token = token_urlsafe()
     config = Config(_env_file=None, database_path=tmp_path / "stage.db", admin_api_token=token,
-                    jivo_webhook_token=token_urlsafe())
+                    jivo_webhook_token=token_urlsafe(), jivo_debounce_seconds=0)
     ext = External()
     app = create_app(config, httpx.MockTransport(ext))
     async with app.router.lifespan_context(app):
@@ -138,7 +141,7 @@ async def test_catalog_cache_retry_and_analogs(env):
     assert len([r for r in ext.requests if r.url.path == "/api/products/7"]) == 1
 
 
-@pytest.mark.parametrize("respond_at", [1, 2, 3])
+@pytest.mark.parametrize("respond_at", [1, 2])
 async def test_cscart_dosage_search_and_fallback(env, respond_at):
     _, _, clients, _ = env
     queries = []
@@ -151,14 +154,33 @@ async def test_cscart_dosage_search_and_fallback(env, respond_at):
         assert all(request.url.params[key] == value for key, value in {
             "match": "all", "pname": "Y", "pkeywords": "Y", "pcode_from_q": "Y"}.items())
         queries.append(request.url.params["q"])
-        assert request.url.params.get("pcode") == ("Y" if len(queries) < 3 else None)
-        products = [wrong_dose, unavailable, target] if len(queries) == 3 else [target]
+        assert request.url.params.get("pcode") == ("Y" if len(queries) == 1 else None)
+        products = [wrong_dose, unavailable, target] if len(queries) == 2 else [target]
         return httpx.Response(200, json={"products": products if len(queries) == respond_at else []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
         client = CSCartClient(http, clients.cscart.s)
         assert [p["id"] for p in await client.search_products("Апоквел 5,4 мг", limit=1)] == [10]
-    assert queries == ["Апоквел 5.4 мг", "Апоквел 5.4", "Апоквел"][:respond_at]
+    assert queries == ["апоквел 5.4", "апоквел"][:respond_at]
+
+
+async def test_cscart_cleans_bars_query_and_ranks_keyword_fallback(env):
+    _, _, clients, _ = env
+    queries = []
+
+    def upstream(request):
+        queries.append((request.url.params["q"], request.url.params.get("pcode")))
+        products = [
+            {**PRODUCT, "product_id": "8", "product": "Капли Барс от клещей для кошек"},
+            {**PRODUCT, "product_id": "9", "product": "Капли Барс от клещей для собак"},
+        ]
+        return httpx.Response(200, json={"products": products if len(queries) > 1 else []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+        client = CSCartClient(http, clients.cscart.s)
+        result = await client.search_products("оригинальные капли Барс от клещей для собак")
+    assert queries == [("барс", "Y"), ("барс", None)]
+    assert [p["id"] for p in result] == [9, 8]
 
 
 async def test_cscart_instruction_seo_and_analog_evidence(env):
@@ -224,6 +246,7 @@ async def test_cscart_get_redirect(env, destination):
 
 async def test_crm_filters_reference_and_courier(env):
     _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "courier", "data": {"courierId": 8}}
     rows = await clients.retailcrm.find_orders("demo", "8 000 000 00 00", "fixture")
     req = ext.requests[0]
     assert req.url.params["filter[customer]"] == "70000000000" and req.url.params["filter[sites][]"] == "fixture"
@@ -232,6 +255,19 @@ async def test_crm_filters_reference_and_courier(env):
     assert rows[0]["items"][0]["quantity"] == 2
     assert await clients.retailcrm.find_orders("another") == []
     assert len([r for r in ext.requests if r.url.path.endswith("/statuses")]) == 1
+
+
+async def test_crm_self_delivery_and_custom_reference(env):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "self-delivery", "address": {"address": "PRIVATE"}, "data": {"courierId": 8}}
+    order, = await clients.retailcrm.find_orders("demo")
+    assert (order["delivery_category"], order["delivery_type"], order["courier"]) == ("self_delivery", "Самовывоз", None)
+    assert order["total"] == 240 and "PRIVATE" not in str(order)
+    assert not any(r.url.path.endswith("/couriers") for r in ext.requests)
+    ext.crm_delivery = {"code": "custom"}
+    custom, = await clients.retailcrm.find_orders("demo")
+    assert custom["delivery_type"] == "Партнёрская доставка"
+    assert sum(r.url.path.endswith("/delivery-types") for r in ext.requests) == 1
 
 
 async def test_cdek_refresh_and_point(env):
@@ -291,7 +327,7 @@ async def test_crm_enrichment_in_playground(env):
     res = await playground(api)
     order = res["tool_calls"][0]["result"][0]
     assert order["tracking_url"].endswith("?order_id=test-track") and order["tracking"]["status"] == "В пути"
-    assert order["courier"]["phone"]
+    assert order["courier"] is None and "address" not in order["tracking"]
     transcript = (await api.get(API + f"/conversations/{res['conversation_id']}")).json()
     assert transcript["messages"][-1]["tool_calls_json"] == res["tool_calls"]
 
@@ -309,7 +345,7 @@ async def test_cdek_tracking_fallback_by_order_number_in_playground(env, im_numb
     assert order["tracking_url"] == "https://www.cdek.ru/ru/tracking?order_id=12345"
     assert order["tracking"]["history"][0]["name"] == "В пути"
     assert order["cdek_tracking"] == {"status": "В пути", "delivery_point": "DEMO", "city": "Город",
-                                      "address": "Тестовый ПВЗ", "planned_delivery_date": "2026-01-02"}
+                                      "planned_delivery_date": "2026-01-02"}
     assert "«В пути»" in response["reply"] and order["tracking_url"] in response["reply"]
     assert [req.url.params["im_number"] for req in ext.requests if req.url.path == "/v2/orders"] == attempts
 
@@ -507,6 +543,105 @@ async def test_fast_ack_and_ordered_background_delivery(env):
     await wait_until(lambda: not app.state.background_tasks)
 
 
+async def test_jivo_debounce_groups_quick_messages(env):
+    api, ext, _, app = env
+    await provider(api)
+    app.state.config.jivo_debounce_seconds = 0.25
+    ext.llm = [call("transfer_to_operator", reason="Доставка")]
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    for mid, text_value in [("question", "Можно добавить доставку?"), ("order", "Номер заказа demo")]:
+        payload = event("CLIENT_MESSAGE", mid)
+        payload["message"]["text"] = text_value
+        assert (await api.post(url, json=payload)).status_code == 200
+        assert not ext.requests
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    llm_requests = [req for req in ext.requests if req.url.path.endswith("/chat/completions")]
+    assert len(llm_requests) == 1
+    assert json.loads(llm_requests[0].content)["messages"][-1]["content"] == (
+        "Можно добавить доставку?\nНомер заказа demo")
+    chat = (await api.get(API + "/conversations?source=jivo")).json()[0]
+    messages = (await api.get(API + f"/conversations/{chat['id']}")).json()["messages"]
+    assert [m["role"] for m in messages] == ["user", "user", "assistant"]
+    assert messages[-1]["reply_to"] == messages[1]["id"]
+
+
+async def test_jivo_memory_loads_only_recent_history_for_same_client(env):
+    api, ext, _, app = env
+    await provider(api)
+    async with app.state.db.session() as db:
+        for index, (client, offset, contents) in enumerate([
+                ("client", 10, ["Старейшая реплика", "Реплика 2", "Реплика 3", "Реплика 4", "Капли Барс"]),
+                ("client", 130, ["За пределами двух часов"]),
+                ("another", 5, ["Сообщение другого клиента"]),
+        ]):
+            at = now() - timedelta(minutes=offset)
+            chat = Conversation(source="jivo", jivo_chat_id=f"history-{index}", client_id=client, created_at=at, status="closed")
+            db.add(chat)
+            await db.flush()
+            db.add_all(Message(conversation_id=chat.id, role="user", content=body, created_at=at) for body in contents)
+        await db.commit()
+    ext.llm = [call("transfer_to_operator", reason="Нужен оператор")]
+    payload = event("CLIENT_MESSAGE")
+    payload["message"]["text"] = "Можно заказать семь пачек?"
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    assert (await api.post(url, json=payload)).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    body = json.loads(ext.requests[0].content)
+    system = body["messages"][0]["content"]
+    assert "Предыдущий недавний диалог этого клиента" in system
+    assert "Капли Барс" in system and "Реплика 2" in system
+    assert all(x not in system for x in ("Сообщение другого клиента", "За пределами двух часов", "Старейшая реплика"))
+
+
+async def test_jivo_start_when_paused_invites_operator(env):
+    api, ext, _, app = env
+    await api.put(API + "/settings", json={"bot_enabled": False})
+    app.state.config.jivo_debounce_seconds = 2.5
+    payload = event("CLIENT_MESSAGE")
+    payload["message"]["text"] = "/start abc123"
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    assert (await api.post(url, json=payload)).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    assert [item["event"] for item in ext.sent] == ["BOT_MESSAGE", "INVITE_AGENT"]
+    assert all(req.url.path.startswith("/bot/") for req in ext.requests)
+
+
+async def test_knowledge_base_saved_audited_and_passed_to_agent(env):
+    api, ext, _, _ = env
+    await provider(api)
+    faq = "Самовывоз доступен с 10:00 до 19:00."
+    assert (await api.put(API + "/settings", json={"knowledge_base": faq})).json()["knowledge_base"] == faq
+    assert (await api.get(API + "/settings")).json()["knowledge_base"] == faq
+    logs = (await api.get(API + "/logs?event=settings.updated")).json()
+    assert logs[0]["details"] == {"fields": ["knowledge_base"]}
+    ext.llm = [reply(faq)]
+    response = await playground(api, "Когда открыт самовывоз?")
+    assert response["reply"] == faq and not response["tool_calls"]
+    assert faq in json.loads(ext.requests[-1].content)["messages"][0]["content"]
+
+
+async def test_knowledge_base_migration_preserves_paused_bot(env):
+    api, _, _, app = env
+    await api.put(API + "/settings", json={"bot_enabled": False})
+    async with app.state.db.engine.begin() as conn:
+        await conn.exec_driver_sql("ALTER TABLE settings DROP COLUMN knowledge_base")
+    await app.state.db.initialize()
+    settings = (await api.get(API + "/settings")).json()
+    assert settings["knowledge_base"] == "" and settings["bot_enabled"] is False
+
+
+async def test_truncated_reply_falls_back_without_sending_partial_text(env):
+    api, ext, _, _ = env
+    await provider(api, ("anthropic", "openai"))
+    ext.llm = [
+        {"content": [{"type": "tool_use", "id": "catalog", "name": "search_catalog", "input": {"query": "Образец"}}]},
+        {"content": [{"type": "text", "text": "Незаконченный ответ"}], "stop_reason": "max_tokens"},
+        reply("Образец есть в наличии."),
+    ]
+    result = await playground(api)
+    assert result["provider_used"] == "openai" and result["reply"] == "Образец есть в наличии."
+
+
 async def test_tool_calls_run_in_parallel_and_keep_order(env, monkeypatch):
     api, ext, _, _ = env
     await provider(api)
@@ -551,7 +686,7 @@ async def test_default_provider_model_presets(env):
 
 def test_sanitize_chat_text():
     text = "### **Наличие**\n* __20 таблеток__ за `120 ₽`\n[Карточка](https://shop.invalid/a_(20))"
-    cleaned = "Наличие\n• 20 таблеток за 120 ₽\nКарточка (https://shop.invalid/a_(20))"
+    cleaned = "Наличие\n20 таблеток за 120 ₽\nКарточка (https://shop.invalid/a_(20))"
     assert sanitize_chat_text(text) == cleaned
     assert sanitize_chat_text(cleaned) == cleaned
     assert sanitize_chat_text("[https://shop.invalid/a](https://shop.invalid/a)") == "https://shop.invalid/a"

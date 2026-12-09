@@ -44,6 +44,7 @@ export type Provider = {
 };
 export type Settings = {
   system_prompt: string;
+  knowledge_base: string;
   temperature: number;
   history_limit: number;
   bot_enabled: boolean;

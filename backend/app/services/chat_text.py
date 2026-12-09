@@ -18,12 +18,12 @@ def sanitize_chat_text(text: str) -> str:
         return url if label.strip() == url else f"{label} ({url})"
 
     text = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", text)
+    text = re.sub(r"(?m)^[ \t]*(?:[-+*]|[0-9]{1,3}[.)])[ \t]+", "", text)
     text = re.sub(r"\[([^\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)", link, text)
     text = re.sub(r"(\*\*|__|`)([^\n]+?)\1", r"\2", text)
     # Leave literal punctuation within bare URLs intact.
     parts = re.split(r"(https?://[^\s<>]+)", text)
     for i in range(0, len(parts), 2):
         part = parts[i].replace("**", "").replace("__", "").replace("`", "")
-        part = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1• ", part)
         parts[i] = re.sub(r"(?<!\w)([*_])(?=\S)([^\n]*?\S)\1(?!\w)", r"\2", part)
     return "".join(parts).strip()

@@ -41,6 +41,7 @@ class SettingsInput(Schema):
     cdek_client_id: str = ""
     cdek_client_secret: str = ""
     system_prompt: str = Field("", min_length=1, max_length=32000)
+    knowledge_base: str = Field("", max_length=32000)
     temperature: float = Field(0.2, ge=0, le=1)
     history_limit: int = Field(20, ge=1, le=200)
     bot_enabled: bool = True
@@ -58,7 +59,7 @@ class ProviderInput(Schema):
     priority: int = Field(0, ge=0)
     enabled: bool = True
     timeout_seconds: float = Field(30, gt=0, le=180)
-    max_tokens: int = Field(1024, ge=1, le=131072)
+    max_tokens: int = Field(2048, ge=1, le=131072)
 
 
 class Playground(Schema):

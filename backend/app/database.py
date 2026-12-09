@@ -33,11 +33,14 @@ class Database:
     async def initialize(self):
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            columns = await conn.exec_driver_sql("PRAGMA table_info(settings)")
+            if "knowledge_base" not in {column[1] for column in columns}:
+                await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN knowledge_base TEXT NOT NULL DEFAULT ''")
             settings = await conn.execute(insert(Settings).values(id=1).on_conflict_do_nothing())
             if settings.rowcount:
                 await conn.execute(insert(Provider).on_conflict_do_nothing(), [
                     dict(id=priority, provider_type=kind, name=name, base_url=url, model=model,
-                         api_key="", enabled=False, priority=priority, timeout_seconds=30, max_tokens=1024)
+                         api_key="", enabled=False, priority=priority, timeout_seconds=30, max_tokens=2048)
                     for priority, (kind, name, url, model) in enumerate(DEFAULT_PROVIDERS, 1)
                 ])
 

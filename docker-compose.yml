@@ -18,6 +18,7 @@ services:
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
       JIVO_WEBHOOK_TOKEN: ${JIVO_WEBHOOK_TOKEN:-}
+      JIVO_DEBOUNCE_SECONDS: ${JIVO_DEBOUNCE_SECONDS:-2.5}
       DATABASE_PATH: /app/data/agent.db
     volumes:
       - jivo_ai_data:/app/data

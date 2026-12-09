@@ -314,7 +314,7 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
                     priority: rows.length + 1,
                     enabled: true,
                     timeout_seconds: 30,
-                    max_tokens: 1024,
+                    max_tokens: 2048,
                   },
                 ])
               }
@@ -452,6 +452,7 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
 }
 function Prompt({ initial }: { initial: Settings }) {
   const [prompt, set] = useState(initial.system_prompt),
+    [knowledgeBase, setKnowledgeBase] = useState(initial.knowledge_base),
     [temp, setTemp] = useState(initial.temperature),
     [limit, setLimit] = useState(initial.history_limit),
     a = useAction();
@@ -463,6 +464,7 @@ function Prompt({ initial }: { initial: Settings }) {
         void a.run(async () => {
           await api("/settings", "PUT", {
             system_prompt: prompt,
+            knowledge_base: knowledgeBase,
             temperature: temp,
             history_limit: limit,
           });
@@ -482,6 +484,19 @@ function Prompt({ initial }: { initial: Settings }) {
             rows={7}
             value={prompt}
             onChange={(e) => set(e.target.value)}
+          />
+        </label>
+        <label>
+          База знаний магазина (FAQ, доставка, самовывоз)
+          <span className="muted">
+            Укажите подтверждённые условия доставки и самовывоза, график работы,
+            сведения об оригинальности и ответы на частые вопросы.
+          </span>
+          <textarea
+            maxLength={32000}
+            rows={7}
+            value={knowledgeBase}
+            onChange={(e) => setKnowledgeBase(e.target.value)}
           />
         </label>
         <button

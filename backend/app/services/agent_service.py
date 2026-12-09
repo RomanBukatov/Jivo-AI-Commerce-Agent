@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 from time import monotonic
 
 from pydantic import ValidationError
@@ -15,6 +17,9 @@ from .chat_text import HANDOFF_MESSAGE, START_GREETING, is_start_command, saniti
 from .llm_router import LLMRouter, ProvidersUnavailable
 
 
+logger = logging.getLogger(__name__)
+
+
 TOOLS = {
     "search_catalog": (schemas.Catalog, "Поиск товаров по названию или артикулу. Если поиск с дозировкой пуст, повтори только по названию и проверь дозировку в найденных карточках."),
     "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки. Для вызова сначала получи id из search_catalog."),
@@ -26,7 +31,8 @@ TOOLS = {
 
 TOOL_GUIDANCE = (
     "Для вопросов о товаре сначала вызови search_catalog и дождись результата. Затем используй его id для инструкции "
-    "и аналогов. При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
+    "и аналогов. Если нужны и инструкция, и аналоги, запроси оба инструмента одним шагом. "
+    "При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
     "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
     "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
     "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
@@ -82,6 +88,20 @@ async def execute(clients, name, args, settings):
     if name == "track_cdek":
         return await methods[name](args["track_number"])
     return await methods[name](**args)
+
+
+async def run_tool(clients, call, settings):
+    name = call["function"]["name"]
+    args = {}
+    try:
+        args = json.loads(call["function"]["arguments"])
+        parsed = TOOLS[name][0].model_validate(args)
+        result = await execute(clients, name, parsed.model_dump(), settings)
+    except Exception as exc:
+        if not isinstance(exc, (ValueError, KeyError, TypeError, ValidationError, UpstreamError)):
+            logger.warning("Tool %s failed: %s", name, type(exc).__name__)
+        result = {"error": "tool_unavailable_or_invalid_arguments"}
+    return {"name": name, "arguments": args, "result": result}
 
 
 def include_cdek_status(text, trace):
@@ -142,16 +162,11 @@ async def generate_reply(app, db, conv, user, settings):
             break
         messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls,
                          "_responses": turn.response_items})
-        for call in turn.calls[:12]:
-            name = call["function"]["name"]
-            args = {}
-            try:
-                args = json.loads(call["function"]["arguments"])
-                parsed = TOOLS[name][0].model_validate(args)
-                result = await execute(clients, name, parsed.model_dump(), settings)
-            except (ValueError, KeyError, TypeError, ValidationError, UpstreamError):
-                result = {"error": "tool_unavailable_or_invalid_arguments"}
-            trace.append({"name": name, "arguments": args, "result": result})
+        calls = turn.calls[:12]
+        results = await asyncio.gather(*(run_tool(clients, call, settings) for call in calls))
+        trace.extend(results)
+        for call, outcome in zip(calls, results, strict=True):
+            name, result = outcome["name"], outcome["result"]
             if name == "transfer_to_operator":
                 escalated = result.get("transferred", False)
                 text = HANDOFF_MESSAGE if escalated else "Сейчас перевод на оператора недоступен."

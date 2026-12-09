@@ -12,7 +12,8 @@ DEFAULT_PROVIDERS = (
     ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-6-luna"),
     ("anthropic", "Anthropic Claude", "https://api.anthropic.com/v1", "claude-haiku-5-5"),
     ("glm", "GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash"),
-    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash"),
+    ("qwen", "Qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-flash"),
 )
 
 

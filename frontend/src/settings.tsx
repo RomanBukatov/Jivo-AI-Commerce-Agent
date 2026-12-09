@@ -211,7 +211,8 @@ const providerDefaults: Record<string, { model: string; base_url: string }> = {
   openai: { model: "gpt-6-luna", base_url: "https://api.openai.com/v1" },
   anthropic: { model: "claude-haiku-5-5", base_url: "https://api.anthropic.com/v1" },
   glm: { model: "glm-5.3-flash", base_url: "https://open.bigmodel.cn/api/paas/v4" },
-  deepseek: { model: "deepseek-chat", base_url: "https://api.deepseek.com/v1" },
+  deepseek: { model: "deepseek-flash", base_url: "https://api.deepseek.com/v1" },
+  qwen: { model: "qwen3.7-flash", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
 };
 export function Models() {
   const s = useData<Settings>("/settings"),

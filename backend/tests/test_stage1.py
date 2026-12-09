@@ -12,6 +12,7 @@ from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
 from backend.app.main import create_app
 from backend.app.models import Settings, SystemLog
+from backend.app.services import agent_service
 from backend.app.services.agent_service import analogs_for_model, integrations
 from backend.app.services.chat_text import HANDOFF_MESSAGE, START_GREETING, sanitize_chat_text
 
@@ -504,6 +505,48 @@ async def test_fast_ack_and_ordered_background_delivery(env):
     await wait_until(lambda: len(ext.sent) == 2)
     assert [m["message"]["text"] for m in ext.sent] == ["Первый ответ", "Второй ответ"]
     await wait_until(lambda: not app.state.background_tasks)
+
+
+async def test_tool_calls_run_in_parallel_and_keep_order(env, monkeypatch):
+    api, ext, _, _ = env
+    await provider(api)
+    names = ["get_product_instruction", "find_product_analogs"]
+    batch = [call(name, product_id=7)["choices"][0]["message"]["tool_calls"][0] for name in names]
+    ext.llm = [{"choices": [{"message": {"tool_calls": batch}}]}, reply("Инструкция из карточки")]
+    second_finished = asyncio.Event()
+    completion_order = []
+
+    async def execute(clients, name, args, settings):
+        assert args == {"product_id": 7}
+        if name == names[1]:
+            completion_order.append(name)
+            second_finished.set()
+            raise RuntimeError("Simulated tool failure")
+        await asyncio.wait_for(second_finished.wait(), timeout=2)
+        completion_order.append(name)
+        return {"instruction": "Инструкция из карточки"}
+
+    monkeypatch.setattr(agent_service, "execute", execute)
+    result = await playground(api)
+    assert result["reply"] == "Инструкция из карточки"
+    assert completion_order == names[::-1]
+    assert [item["name"] for item in result["tool_calls"]] == names
+    tool_messages = json.loads(ext.requests[-1].content)["messages"][-2:]
+    assert [item["tool_call_id"] for item in tool_messages] == names
+    assert [json.loads(item["content"]) for item in tool_messages] == [
+        {"instruction": "Инструкция из карточки"},
+        {"error": "tool_unavailable_or_invalid_arguments"},
+    ]
+
+
+async def test_default_provider_model_presets(env):
+    api, _, _, _ = env
+    rows = (await api.get(API + "/providers")).json()
+    assert {row["provider_type"]: row["model"] for row in rows} == {
+        "openai": "gpt-6-luna", "anthropic": "claude-haiku-5-5", "glm": "glm-5.3-flash",
+        "deepseek": "deepseek-flash", "qwen": "qwen3.7-flash",
+    }
+    assert all(not row["enabled"] for row in rows)
 
 
 def test_sanitize_chat_text():

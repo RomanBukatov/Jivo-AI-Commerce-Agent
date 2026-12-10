@@ -780,6 +780,12 @@ nav button.selected > svg:last-child {
   flex: 1 1 10rem;
   min-width: 0;
 }
+.model-field select {
+  width: 100%;
+}
+.model-status {
+  flex-basis: 100%;
+}
 .notice {
   margin: 12px 0;
   color: var(--accent);

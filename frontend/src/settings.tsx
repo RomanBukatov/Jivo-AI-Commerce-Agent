@@ -236,7 +236,7 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
     [savedRows, setSavedRows] = useState(initial),
     [kind, setKind] = useState("openai"),
     [health, setHealth] = useState<Record<number, string>>({}),
-    [models, setModels] = useState<Record<number, string[]>>({}),
+    [models, setModels] = useState<Record<number, { list: string[]; manual?: boolean }>>({}),
     action = useAction();
   function change(i: number, patch: Partial<Provider>) {
     setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
@@ -329,8 +329,11 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
         {rows.map((p, i) => {
           const saved = savedRows.find((row) => row.id === p.id);
           const canLoad = saved && p.base_url === saved.base_url && p.api_key === saved.api_key;
-          const modelList = canLoad && p.id ? models[p.id] : undefined;
-          const listId = "provider-models-" + p.id;
+          const catalog = canLoad && p.id !== undefined ? models[p.id] : undefined;
+          const modelList = catalog?.list;
+          const options = modelList && p.model && !modelList.includes(p.model)
+            ? [p.model, ...modelList]
+            : modelList;
           return (
           <section className="panel provider" key={p.id ?? "new" + i}>
             <div className="panel-head">
@@ -365,12 +368,38 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
               <div className="model-field">
                 <label>
                   Модель
-                  <input
-                    required
-                    value={p.model}
-                    list={modelList ? listId : undefined}
-                    onChange={(e) => change(i, { model: e.target.value })}
-                  />
+                  {options && !catalog?.manual ? (
+                    <select
+                      required
+                      value={p.model ? `model:${p.model}` : ""}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        if (value === "manual") {
+                          setModels((previous) => ({
+                            ...previous,
+                            [p.id!]: { list: modelList!, manual: true },
+                          }));
+                        } else {
+                          change(i, { model: value.slice("model:".length) });
+                        }
+                      }}
+                    >
+                      {!p.model && <option value="" disabled>Выберите модель</option>}
+                      {options.map((id) => (
+                        <option key={id} value={`model:${id}`}>{id}</option>
+                      ))}
+                      <option value="manual">Ввести модель вручную...</option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      autoFocus={catalog?.manual}
+                      placeholder="Идентификатор модели"
+                      value={p.model}
+                      onChange={(e) => change(i, { model: e.target.value })}
+                    />
+                  )}
                 </label>
                 <button
                   type="button"
@@ -378,18 +407,15 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
                   title={!canLoad ? "Сначала сохраните адрес и ключ провайдера" : undefined}
                   onClick={() => action.run(async () => {
                     const list = await api<string[]>("/providers/" + p.id + "/models");
-                    setModels((previous) => ({ ...previous, [p.id!]: list }));
-                    return list.length
-                      ? `Моделей в списке «${p.name}» — ${list.length}.`
-                      : "Провайдер вернул пустой список моделей.";
+                    setModels((previous) => ({ ...previous, [p.id!]: { list } }));
                   })}
                 >
                   Загрузить модели
                 </button>
                 {modelList && (
-                  <datalist id={listId}>
-                    {modelList.map((id) => <option key={id} value={id} />)}
-                  </datalist>
+                  <p className="model-status muted" role="status">
+                    Загружено моделей — {modelList.length}
+                  </p>
                 )}
               </div>
             </div>

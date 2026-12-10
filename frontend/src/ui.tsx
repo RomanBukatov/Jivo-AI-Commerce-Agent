@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { date, statusNames, toolNames, type Message, type Trace } from "./api";
 
+export const mobileLayout = "(width < 1024px)";
+
 export function Brand() {
   return (
     <div className="brand">

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   ArrowRight,
   Bot,
   Boxes,
@@ -40,6 +41,7 @@ import {
   Status,
   Tech,
   Wait,
+  mobileLayout,
   useAction,
 } from "./ui";
 
@@ -203,9 +205,10 @@ export function Playground() {
     [input, setInput] = useState(""),
     [closed, setClosed] = useState(false);
   const action = useAction(),
-    end = useRef<HTMLDivElement>(null);
+    thread = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "nearest" });
+    const el = thread.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
   function resetChat() {
     setMessages([]);
@@ -259,9 +262,9 @@ export function Playground() {
   }
   return (
     <>
-      <div className="page-head">
+      <div className="page-head playground-head">
         <h1>Песочница чата</h1>
-        <div className="toolbar">
+        <div className="toolbar" role="group" aria-label="Действия песочницы">
           <button
             disabled={action.busy}
             onClick={() => {
@@ -272,7 +275,7 @@ export function Playground() {
             <Plus size={16} />
             Новый диалог
           </button>
-          <button disabled={action.busy} onClick={() => {
+          <button disabled={action.busy} aria-label="Очистить историю песочницы" onClick={() => {
             if (!window.confirm("Удалить все тестовые диалоги песочницы?")) return;
             void action.run(async () => {
               const result = await api<{ deleted: number }>("/playground/conversations", "DELETE");
@@ -281,12 +284,12 @@ export function Playground() {
             });
           }}>
             <Trash2 size={16} />
-            Очистить историю песочницы
+            <span>Очистить<span className="clear-label"> историю песочницы</span></span>
           </button>
         </div>
       </div>
       <section className="panel chatbox">
-        <div className="thread">
+        <div className="thread" ref={thread}>
           {!messages.length && (
             <div className="welcome">
               <span className="assistant-orb">
@@ -308,7 +311,6 @@ export function Playground() {
             <Bubble m={m} key={m.id} />
           ))}
           {action.busy && <p className="notice">Ассистент готовит ответ…</p>}
-          <div ref={end} />
         </div>
         <Note text={action.notice} />
         <form
@@ -340,11 +342,30 @@ export function Playground() {
   );
 }
 
-export function Conversations({ selected }: { selected: number | null }) {
+export function Conversations({
+  selected: id,
+  selectChat: setId,
+}: {
+  selected: number | null;
+  selectChat: (id: number | null) => void;
+}) {
   const [filter, setFilter] = useState(""),
     [q, setQ] = useState(""),
-    [page, setPage] = useState(0),
-    [id, setId] = useState(selected);
+    [page, setPage] = useState(0);
+  const listPosition = useRef(0),
+    selectedButton = useRef<HTMLButtonElement | null>(null),
+    backButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!window.matchMedia(mobileLayout).matches) return;
+    if (id != null) {
+      window.scrollTo(0, 0);
+      backButton.current?.focus({ preventScroll: true });
+    } else if (selectedButton.current) {
+      window.scrollTo(0, listPosition.current);
+      selectedButton.current.focus({ preventScroll: true });
+      selectedButton.current = null;
+    }
+  }, [id]);
   const [tick] = useClock(15000),
     params = new URLSearchParams({ q, limit: "21", offset: String(page * 20) });
   if (filter === "operator") params.set("handed_off", "true");
@@ -352,11 +373,11 @@ export function Conversations({ selected }: { selected: number | null }) {
   const list = useData<Chat[]>("/conversations?" + params, tick);
   return (
     <>
-      <div className="page-head">
+      <div className="page-head conversations-head">
         <h1>Диалоги</h1>
       </div>
-      <div className="messenger">
-        <section className="panel">
+      <div className={id == null ? "messenger" : "messenger has-transcript"}>
+        <section className="panel conversation-list" aria-label="Список диалогов">
           <label className="search">
             <Search size={16} />
             <input
@@ -399,7 +420,11 @@ export function Conversations({ selected }: { selected: number | null }) {
               <button
                 className={"list-chat " + (id === c.id ? "chosen" : "")}
                 key={c.id}
-                onClick={() => setId(c.id)}
+                onClick={(e) => {
+                  selectedButton.current = e.currentTarget;
+                  listPosition.current = window.scrollY;
+                  setId(c.id);
+                }}
               >
                 <b>{chatName(c)}</b>
                 <small>
@@ -416,8 +441,13 @@ export function Conversations({ selected }: { selected: number | null }) {
             more={(list.data?.length || 0) > 20}
           />
         </section>
-        <section className="panel">
-          {id ? (
+        <section className="panel conversation-detail" aria-label="Переписка">
+          <div className="conversation-back">
+            <button ref={backButton} onClick={() => setId(null)}>
+              <ArrowLeft size={18} /> Все диалоги
+            </button>
+          </div>
+          {id != null ? (
             <Transcript id={id} tick={tick} />
           ) : (
             <Empty>Выберите диалог для просмотра переписки</Empty>

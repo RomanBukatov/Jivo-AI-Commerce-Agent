@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { api, ApiError, tokenKey } from "./api";
-import { Brand, Note } from "./ui";
+import { Brand, Note, mobileLayout } from "./ui";
 import { Overview, Playground, Conversations, Logs } from "./screens";
 import { Integrations, Models } from "./settings";
 import "./style.css";
@@ -51,6 +51,9 @@ function App() {
     ),
     [page, setPage] = useState(route),
     [drawer, setDrawer] = useState(false);
+  const workspace = useRef<HTMLElement>(null),
+    menuButton = useRef<HTMLButtonElement>(null),
+    closeButton = useRef<HTMLButtonElement>(null);
   const [ready, setReady] = useState(false),
     [key, setKey] = useState(localStorage.getItem(tokenKey) || ""),
     [busy, setBusy] = useState(false),
@@ -93,7 +96,9 @@ function App() {
       else setFailure(true);
     };
     const hash = () => {
-      setPage(route());
+      const nextPage = route();
+      setPage(nextPage);
+      if (nextPage !== 2) setChat(null);
       setDrawer(false);
     };
     window.addEventListener("api-failure", fail);
@@ -108,12 +113,49 @@ function App() {
     localStorage.setItem("commerce.theme", theme);
   }, [theme]);
   useEffect(() => {
+    if (!drawer) return;
     function esc(e: KeyboardEvent) {
       if (e.key === "Escape") setDrawer(false);
     }
+    const mobile = window.matchMedia(mobileLayout);
+    const onResize = () => {
+      if (!mobile.matches) setDrawer(false);
+    };
+    const main = workspace.current;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    if (main) main.inert = true;
+    closeButton.current?.focus();
     window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
-  }, []);
+    mobile.addEventListener("change", onResize);
+    return () => {
+      window.removeEventListener("keydown", esc);
+      mobile.removeEventListener("change", onResize);
+      document.body.style.overflow = previousOverflow;
+      if (main) main.inert = false;
+      menuButton.current?.focus({ preventScroll: true });
+    };
+  }, [drawer]);
+  useEffect(() => {
+    if (!ready || page !== 1 || !window.visualViewport) return;
+    const viewport = window.visualViewport;
+    const main = workspace.current;
+    if (!main) return;
+    // Safari can resize only the visual viewport when the keyboard opens.
+    const resize = () => {
+      if (viewport.scale === 1) {
+        main.style.setProperty("--chat-viewport", `${viewport.height}px`);
+      } else {
+        main.style.removeProperty("--chat-viewport");
+      }
+    };
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      main.style.removeProperty("--chat-viewport");
+    };
+  }, [page, ready]);
   const themeButton = (
     <button
       className="icon-btn"
@@ -123,11 +165,15 @@ function App() {
       {theme === "dark" ? <Sun /> : <Moon />}
     </button>
   );
-  function go(i: number) {
+  function go(i: number, chatId: number | null = null) {
     location.hash = slugs[i];
+    setChat(chatId);
     setPage(i);
     setDrawer(false);
   }
+  useEffect(() => {
+    if (ready) window.scrollTo(0, 0);
+  }, [page, ready]);
   if (!ready)
     return (
       <main className="entry">
@@ -195,19 +241,19 @@ function App() {
     Logs,
   ][page];
   return (
-    <div className="shell">
-      {drawer && (
-        <button
-          className="shade"
-          aria-label="Закрыть меню"
-          onClick={() => setDrawer(false)}
-        />
-      )}
-      <aside className={drawer ? "open" : ""}>
+    <div className={drawer ? "shell drawer-open" : "shell"}>
+      <div className="shade" aria-hidden="true" onClick={() => setDrawer(false)} />
+      <aside
+        id="section-menu"
+        role={drawer ? "dialog" : undefined}
+        aria-modal={drawer || undefined}
+        aria-label="Разделы панели"
+      >
         <Brand />
         <button
           className="drawer-close"
           aria-label="Закрыть меню"
+          ref={closeButton}
           onClick={() => setDrawer(false)}
         >
           <X />
@@ -217,6 +263,7 @@ function App() {
             <button
               key={name}
               className={page === i ? "selected" : ""}
+              aria-current={page === i ? "page" : undefined}
               onClick={() => go(i)}
             >
               <Icon size={19} />
@@ -235,18 +282,21 @@ function App() {
           </button>
         </div>
       </aside>
-      <main className="workspace">
+      <main ref={workspace} className={page === 1 ? "workspace playground" : "workspace"}>
         <header className="top">
           <button
             className="hamburger"
             aria-label="Открыть меню"
+            aria-controls="section-menu"
+            aria-expanded={drawer}
+            ref={menuButton}
             onClick={() => setDrawer(true)}
           >
             <Menu />
           </button>
           <PanelLeftClose size={17} className="desktop-icon" />
-          <span>Рабочее пространство</span>
-          <ChevronRight size={13} />
+          <span className="breadcrumb">Рабочее пространство</span>
+          <ChevronRight size={13} className="breadcrumb" />
           <strong>{sections[page][0]}</strong>
           <div className="spacer" />
           {themeButton}
@@ -254,10 +304,8 @@ function App() {
         <div className="content">
           <Page
             selected={chat}
-            openChat={(id: number) => {
-              setChat(id);
-              go(2);
-            }}
+            selectChat={setChat}
+            openChat={(id: number) => go(2, id)}
           />
         </div>
       </main>

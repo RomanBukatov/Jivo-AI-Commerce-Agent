@@ -27,7 +27,7 @@ class JivoClient(Client):
         return {"event": payload["event"], "chat_id": str(payload["chat_id"]),
                 "client_id": str(payload["client_id"]), "client_name": sender.get("name"),
                 "client_phone": sender.get("phone"),
-                "text": text.strip() if text and message.get("type", "TEXT") == "TEXT" else "",
+                "text": text if message.get("type", "TEXT") == "TEXT" else None,
                 "message_id": message_id}
 
     def endpoint(self):

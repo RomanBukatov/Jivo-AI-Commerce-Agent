@@ -1,4 +1,5 @@
 import asyncio
+import re
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +15,18 @@ from ..services.agent_service import handle_user_message, integrations
 from ..services.chat_text import ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, sanitize_chat_text
 
 router = APIRouter()
+
+
+def ignores_message(patterns, text):
+    if text is None:
+        return False
+    for pattern in patterns:
+        try:
+            if re.fullmatch(pattern, text):
+                return True
+        except (re.error, OverflowError, RecursionError, TypeError):
+            continue
+    return False
 
 
 @router.post("/webhooks/jivo")
@@ -41,6 +54,10 @@ async def webhook(request: Request, token: str = "", db=Depends(session)):
         return {"ok": True}
     if event == "CLIENT_MESSAGE" and not e["message_id"]:
         raise HTTPException(422, "Missing event identifier")
+    if event == "CLIENT_MESSAGE" and ignores_message(settings.ignored_message_patterns, e["text"]):
+        db.add(SystemLog(level="info", event="jivo.ignored_auto_message", details={}))
+        await db.commit()
+        return {"ok": True}
     await db.execute(insert(Conversation).values(jivo_chat_id=e["chat_id"], source="jivo",
                      client_id=e["client_id"], client_name=e["client_name"], client_phone=e["client_phone"])
                      .on_conflict_do_nothing(index_elements=["jivo_chat_id"]))
@@ -49,7 +66,7 @@ async def webhook(request: Request, token: str = "", db=Depends(session)):
     if event == "CLIENT_MESSAGE":
         external_id = f'{len(e["chat_id"])}:{e["chat_id"]}:{e["message_id"]}'
         can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
-        await db.execute(insert(Message).values(conversation_id=conv.id, role="user", content=e["text"],
+        await db.execute(insert(Message).values(conversation_id=conv.id, role="user", content=(e["text"] or "").strip(),
                          pending=(conv.status == "active" and (settings.bot_enabled or can_handoff)) or
                          (conv.status == "waiting_operator" and can_handoff), external_message_id=external_id)
                          .on_conflict_do_nothing(index_elements=["external_message_id"]))

@@ -16,7 +16,7 @@ from backend.app.models import Conversation, Message, Settings, SystemLog, now
 from backend.app.services import agent_service
 from backend.app.services.agent_service import analogs_for_model, integrations
 from backend.app.services.chat_text import (
-    ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, START_GREETING, sanitize_chat_text,
+    ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, REPLY_LIMIT_MESSAGE, sanitize_chat_text,
 )
 
 API = "/api/v1"
@@ -753,14 +753,17 @@ async def test_knowledge_base_saved_audited_and_passed_to_agent(env):
     assert faq in json.loads(ext.requests[-1].content)["messages"][0]["content"]
 
 
-async def test_knowledge_base_migration_preserves_paused_bot(env):
+async def test_settings_migration_preserves_paused_bot(env):
     api, _, _, app = env
     await api.put(API + "/settings", json={"bot_enabled": False})
     async with app.state.db.engine.begin() as conn:
         await conn.exec_driver_sql("ALTER TABLE settings DROP COLUMN knowledge_base")
+        await conn.exec_driver_sql("ALTER TABLE settings DROP COLUMN ignored_message_patterns")
+        await conn.exec_driver_sql("ALTER TABLE settings DROP COLUMN max_bot_replies_per_session")
     await app.state.db.initialize()
     settings = (await api.get(API + "/settings")).json()
     assert settings["knowledge_base"] == "" and settings["bot_enabled"] is False
+    assert settings["ignored_message_patterns"] == [] and settings["max_bot_replies_per_session"] == 5
 
 
 async def test_truncated_reply_falls_back_without_sending_partial_text(env):
@@ -823,30 +826,140 @@ def test_sanitize_chat_text():
     assert sanitize_chat_text(text) == cleaned
     assert sanitize_chat_text(cleaned) == cleaned
     assert sanitize_chat_text("[https://shop.invalid/a](https://shop.invalid/a)") == "https://shop.invalid/a"
-    url = "https://petdog.ru/a__b__c"
+    url = "https://shop.invalid/a__b__c"
     assert sanitize_chat_text(f"**Товар**\n\n\n{url}\n`{url}`") == f"Товар\n\n{url}\n{url}"
 
 
-async def test_start_greeting_without_llm_and_playground_cleanup(env):
+START_PATTERN = r"^/start(?: [0-9a-f]{64}| )?$"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_jivo_ignores_configured_auto_messages(env, enabled):
     api, ext, _, app = env
     await provider(api)
-    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    assert (await api.put(API + "/settings", json={
+        "bot_enabled": enabled, "ignored_message_patterns": [START_PATTERN],
+    })).status_code == 200
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    for index, message in enumerate(("/start", "/start ", "/start " + "a0" * 32)):
+        payload = event("CLIENT_MESSAGE", f"ignored-{index}")
+        payload["message"]["text"] = message
+        response = await api.post("/jivo/webhook", params={"secret": token}, json=payload)
+        assert response.status_code == 200 and response.json() == {"ok": True}
+    assert (await api.get(API + "/conversations")).json() == []
+    assert not ext.requests and not ext.sent
+    logs = (await api.get(API + "/logs", params={"event": "jivo.ignored_auto_message"})).json()
+    assert len(logs) == 3 and all(log["level"] == "info" and log["details"] == {} for log in logs)
+
+
+async def test_jivo_processes_customer_question_after_start(env):
+    api, ext, _, app = env
+    await provider(api)
+    assert (await api.put(API + "/settings", json={"knowledge_base": "Тестовые условия магазина."})).status_code == 200
+    async with app.state.db.session() as db:
+        settings = await db.get(Settings, 1)
+        settings.ignored_message_patterns = ["(", START_PATTERN]
+        await db.commit()
+    ext.llm = [reply("Уточню цену.")]
+    token = app.state.config.jivo_webhook_token.get_secret_value()
     payload = event("CLIENT_MESSAGE")
-    payload["message"]["text"] = "/start abc123"
-    assert (await api.post(url, json=payload)).status_code == 200
+    payload["message"]["text"] = "/start подскажите цену Апоквела"
+    assert (await api.post("/jivo/webhook", params={"secret": token}, json=payload)).status_code == 200
     await wait_until(lambda: ext.sent and not app.state.background_tasks)
-    assert [req.url.path.startswith("/bot/") for req in ext.requests] == [True]
-    assert [(m["event"], m["message"]["text"]) for m in ext.sent] == [("BOT_MESSAGE", START_GREETING)]
+    body = json.loads(ext.requests[0].content)
+    assert body["messages"][-1]["content"] == payload["message"]["text"]
+    assert [(m["event"], m["message"]["text"]) for m in ext.sent] == [("BOT_MESSAGE", "Уточню цену.")]
+
+
+async def test_playground_cleanup_preserves_jivo(env):
+    api, ext, _, app = env
+    await api.put(API + "/settings", json={"bot_enabled": False})
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    assert (await api.post("/jivo/webhook", params={"secret": token}, json=event("CLIENT_MESSAGE"))).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
     jivo = (await api.get(API + "/conversations", params={"source": "jivo"})).json()[0]
-    result = await playground(api, "/start abc123")
-    assert result["reply"] == START_GREETING and result["status"] == "active"
-    assert result["model_used"] is None and result["tool_calls"] == []
+    result = await playground(api)
     assert (await api.delete(API + "/playground/conversations", headers={"Authorization": ""})).status_code == 401
     assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 1}
     assert (await api.get(API + f"/conversations/{result['conversation_id']}")).status_code == 404
     retained = (await api.get(API + f"/conversations/{jivo['id']}")).json()
-    assert retained["messages"][1]["content"] == START_GREETING and retained["status"] == "active"
+    assert retained["messages"][1]["content"] == HANDOFF_MESSAGE and retained["status"] == "escalated"
     assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 0}
+
+
+@pytest.mark.parametrize("limit", [0, 2, 5])
+async def test_playground_session_reply_limit(env, limit):
+    api, ext, _, _ = env
+    await provider(api)
+    settings = await api.put(API + "/settings", json={
+        "bot_enabled": False, "max_bot_replies_per_session": limit, "knowledge_base": "Условия магазина.",
+        "history_limit": 1,
+    })
+    assert settings.json()["max_bot_replies_per_session"] == limit
+    count = limit or 6
+    ext.llm = [reply("Ответ")] * count
+    for _ in range(count):
+        result = (await api.post(API + "/playground/chat", json={"message": "Вопрос", "session_id": "one"})).json()
+        assert result["reply"] == "Ответ" and result["status"] == "active"
+    if limit:
+        result = (await api.post(API + "/playground/chat", json={"message": "Вопрос", "session_id": "one"})).json()
+        assert result["reply"] == REPLY_LIMIT_MESSAGE and result["status"] == "escalated"
+        assert result["model_used"] is None
+        assert result["tool_calls"] == [{"name": "transfer_to_operator",
+                                         "arguments": {"reason": "reply_limit_reached"},
+                                         "result": {"transferred": True}}]
+    assert len(ext.requests) == count
+    ext.llm = [reply("Новая сессия")]
+    assert (await playground(api))["reply"] == "Новая сессия"
+
+
+async def test_jivo_session_reply_limit_invites_operator(env):
+    api, ext, _, app = env
+    await provider(api)
+    await api.put(API + "/settings", json={"max_bot_replies_per_session": 2, "knowledge_base": "Условия магазина."})
+    ext.llm = [reply("Ответ")] * 2
+    token = app.state.config.jivo_webhook_token.get_secret_value()
+    for index, expected in enumerate((1, 2, 4)):
+        response = await api.post("/jivo/webhook", params={"secret": token}, json=event("CLIENT_MESSAGE", str(index)))
+        assert response.status_code == 200
+        await wait_until(lambda: len(ext.sent) == expected and not app.state.background_tasks)
+    assert [item["event"] for item in ext.sent] == ["BOT_MESSAGE", "BOT_MESSAGE", "BOT_MESSAGE", "INVITE_AGENT"]
+    assert ext.sent[-2]["message"]["text"] == REPLY_LIMIT_MESSAGE
+    assert sum(req.url.path.endswith("/chat/completions") for req in ext.requests) == 2
+    chat = (await api.get(API + "/conversations")).json()[0]
+    assert chat["status"] == "escalated"
+    messages = (await api.get(API + f"/conversations/{chat['id']}")).json()["messages"]
+    assert messages[-1]["escalated"]
+    assert messages[-1]["tool_calls_json"][0]["arguments"] == {"reason": "reply_limit_reached"}
+
+
+async def test_reply_controls_validate_and_audit(env):
+    api, _, _, _ = env
+    defaults = (await api.get(API + "/settings")).json()
+    assert defaults["max_bot_replies_per_session"] == 5 and defaults["ignored_message_patterns"] == []
+    for body in ({"ignored_message_patterns": ["("]}, {"max_bot_replies_per_session": -1},
+                 {"max_bot_replies_per_session": 51}):
+        assert (await api.put(API + "/settings", json=body)).status_code == 422
+    changes = {"ignored_message_patterns": ["/start "], "max_bot_replies_per_session": 2}
+    saved = (await api.put(API + "/settings", json=changes)).json()
+    assert {key: saved[key] for key in changes} == changes
+    log = (await api.get(API + "/logs", params={"event": "settings.updated"})).json()[0]
+    assert set(log["details"]["fields"]) == changes.keys()
+
+
+async def test_empty_catalog_can_answer_without_knowledge_base(env, monkeypatch):
+    api, ext, clients, _ = env
+    await provider(api)
+
+    async def no_products(query):
+        return []
+
+    monkeypatch.setattr(clients.cscart, "search_products", no_products)
+    ext.llm = [call("search_catalog", query="Образец 5"), call("search_catalog", query="Образец"),
+               reply("Этого товара сейчас нет в каталоге. Могу связать вас с оператором.")]
+    result = await playground(api, "Есть Образец 5 мг?")
+    assert result["reply"] == "Этого товара сейчас нет в каталоге. Могу связать вас с оператором."
+    assert result["status"] == "active" and len(result["tool_calls"]) == 2
 
 
 @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])

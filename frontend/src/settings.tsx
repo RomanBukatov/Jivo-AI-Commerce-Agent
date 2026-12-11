@@ -481,6 +481,8 @@ function ProviderForm({ initial }: { initial: Provider[] }) {
 function Prompt({ initial }: { initial: Settings }) {
   const [prompt, set] = useState(initial.system_prompt),
     [knowledgeBase, setKnowledgeBase] = useState(initial.knowledge_base),
+    [ignoredPatterns, setIgnoredPatterns] = useState(initial.ignored_message_patterns.join("\n")),
+    [replyLimit, setReplyLimit] = useState(String(initial.max_bot_replies_per_session)),
     [temp, setTemp] = useState(initial.temperature),
     [limit, setLimit] = useState(initial.history_limit),
     a = useAction();
@@ -493,6 +495,8 @@ function Prompt({ initial }: { initial: Settings }) {
           await api("/settings", "PUT", {
             system_prompt: prompt,
             knowledge_base: knowledgeBase,
+            ignored_message_patterns: ignoredPatterns.split(/\r?\n/).filter((line) => line.trim() !== ""),
+            max_bot_replies_per_session: Number(replyLimit),
             temperature: temp,
             history_limit: limit,
           });
@@ -565,6 +569,33 @@ function Prompt({ initial }: { initial: Settings }) {
             />
           </label>
         </div>
+        <label>
+          Лимит ответов бота за диалог
+          <span className="muted">
+            После этого количества ответов бот переведёт диалог на оператора. 0 — без ограничения.
+          </span>
+          <input
+            type="number"
+            min="0"
+            max="50"
+            step="1"
+            required
+            value={replyLimit}
+            onChange={(e) => setReplyLimit(e.target.value)}
+          />
+        </label>
+        <label>
+          Игнорировать автоматические сообщения (шаблоны)
+          <span className="muted">
+            Укажите по одному шаблону на строку. Например, автоматическая отбивка при подписке
+            через MAX — бот не будет на неё отвечать и звать оператора.
+          </span>
+          <textarea
+            rows={4}
+            value={ignoredPatterns}
+            onChange={(e) => setIgnoredPatterns(e.target.value)}
+          />
+        </label>
         <button className="primary">
           <Check size={16} />
           Сохранить правила

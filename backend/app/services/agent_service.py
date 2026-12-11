@@ -13,9 +13,9 @@ from ..clients.cdek import CDEKClient
 from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
-from ..config import CHAT_GUIDANCE
+from ..config import CHAT_GUIDANCE, CONSULTATION_RULES
 from ..models import Conversation, Message, Provider, Settings, now
-from .chat_text import HANDOFF_MESSAGE, START_GREETING, is_start_command, sanitize_chat_text
+from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
 
 
@@ -34,8 +34,8 @@ TOOLS = {
 TOOL_GUIDANCE = (
     "Для вопросов о товаре сначала вызови search_catalog и дождись результата. Затем используй его id для инструкции "
     "и аналогов. Если нужны и инструкция, и аналоги, запроси оба инструмента одним шагом. "
-    "Ищи по короткому названию (1–2 слова). Если каталог ничего не вернул, повтори поиск по одному главному слову. "
-    "Сделай такой повтор один раз. "
+    "Ищи по короткому названию (1–2 слова). Если каталог ничего не вернул, один раз повтори поиск по "
+    "исправленному названию или по одному главному слову. "
     "Если поиск показал подходящий товар, ответь по найденным карточкам: назови подходящие варианты для нужного вида "
     "животного, укажи наличие, цену и ссылку. Если спрашивают об оригинальности, а отдельного подтверждения нет, "
     "сообщи, что по карточке подлинность подтвердить нельзя. Отсутствие подтверждения подлинности само по себе "
@@ -157,8 +157,12 @@ async def recent_client_history(db, conv):
         Message.created_at >= now() - timedelta(hours=2), Message.role.in_(("user", "assistant")),
         ~Message.pending, Message.content != "",
     ).order_by(Message.created_at.desc(), Message.id.desc()).limit(4))
-    return [{"role": row.role, "content": row.content} for row in reversed(rows.all())
-            if row.role != "user" or not is_start_command(row.content)]
+    return [{"role": row.role, "content": row.content} for row in reversed(rows.all())]
+
+
+def catalog_returned_no_products(trace):
+    results = [call["result"] for call in trace if call["name"] == "search_catalog"]
+    return bool(results) and all(result == [] for result in results)
 
 
 async def generate_reply(app, db, conv, users, settings):
@@ -168,9 +172,8 @@ async def generate_reply(app, db, conv, users, settings):
     query = select(Message).where(Message.conversation_id == conv.id, sequence < users[0].id)
     history_limit = max(0, settings.history_limit - 1)
     rows = (await db.scalars(query.order_by(sequence.desc(), Message.id.desc()).limit(max(2, history_limit)))).all()
-    messages = [{"role": m.role, "content": m.content} for m in reversed(rows[:history_limit])
-                if m.role != "user" or not is_start_command(m.content)]
-    messages.append({"role": "user", "content": "\n".join(m.content for m in users if not is_start_command(m.content))})
+    messages = [{"role": m.role, "content": m.content} for m in reversed(rows[:history_limit])]
+    messages.append({"role": "user", "content": "\n".join(m.content for m in users)})
     previous = await recent_client_history(db, conv) if len(rows) + len(users) <= 2 else []
     # Return the read connection to the pool while waiting for external services.
     await db.commit()
@@ -182,6 +185,8 @@ async def generate_reply(app, db, conv, users, settings):
     text = ""
     router = LLMRouter(app.state.http, db)
     system = f"{settings.system_prompt}\n\n{TOOL_GUIDANCE}"
+    if CONSULTATION_RULES not in settings.system_prompt:
+        system += f"\n\n{CONSULTATION_RULES}"
     if CHAT_GUIDANCE not in settings.system_prompt:
         system += f"\n\n{CHAT_GUIDANCE}"
     faq = settings.knowledge_base.strip()
@@ -198,7 +203,7 @@ async def generate_reply(app, db, conv, users, settings):
             break
         provider, model = turn.provider, turn.model
         if not turn.calls:
-            if faq or any(t["result"] and "error" not in t["result"] for t in trace):
+            if faq or catalog_returned_no_products(trace) or any(t["result"] and "error" not in t["result"] for t in trace):
                 text = sanitize_chat_text(include_cdek_status(turn.text, trace))
             break
         messages.append({"role": "assistant", "content": turn.text or None, "tool_calls": turn.calls,
@@ -211,11 +216,15 @@ async def generate_reply(app, db, conv, users, settings):
             if name == "transfer_to_operator":
                 escalated = result.get("transferred", False)
                 text = HANDOFF_MESSAGE if escalated else "Сейчас перевод на оператора недоступен."
+                if catalog_returned_no_products(trace):
+                    text = f"Этого товара сейчас нет в каталоге магазина. {text}"
                 break
             model_result = analogs_for_model(result) if name == "find_product_analogs" and isinstance(result, list) else result
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(model_result, ensure_ascii=False)})
         if text:
             break
+    if not text and catalog_returned_no_products(trace):
+        text = "Этого товара сейчас нет в каталоге магазина. Если нужно, могу связать вас с оператором."
     if not text:
         escalated = settings.escalation_enabled
         text = HANDOFF_MESSAGE if escalated else "Сейчас недостаточно данных для ответа."
@@ -234,8 +243,14 @@ async def handle_user_message(app, db, user, batch=None):
             item.pending = False
         await db.commit()
         return None
-    if all(is_start_command(item.content) for item in users):
-        text, provider, model, trace, escalated = START_GREETING, None, None, [], False
+    limit = settings.max_bot_replies_per_session
+    reply_count = await db.scalar(select(func.count(Message.id)).where(
+        Message.conversation_id == conv.id, Message.role == "assistant", ~Message.pending,
+    )) if limit else 0
+    if limit and reply_count >= limit:
+        text, provider, model, escalated = REPLY_LIMIT_MESSAGE, None, None, True
+        trace = [{"name": "transfer_to_operator", "arguments": {"reason": "reply_limit_reached"},
+                  "result": {"transferred": True}}]
     else:
         text, provider, model, trace, escalated = await generate_reply(app, db, conv, users, settings)
     # Acquire the write slot conditionally so that a human joining during generation wins.

@@ -1,9 +1,10 @@
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 def utc_timestamp(value: datetime):
@@ -42,10 +43,22 @@ class SettingsInput(Schema):
     cdek_client_secret: str = ""
     system_prompt: str = Field("", min_length=1, max_length=32000)
     knowledge_base: str = Field("", max_length=32000)
+    ignored_message_patterns: list[Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)]] = Field(default_factory=list)
+    max_bot_replies_per_session: int = Field(5, ge=0, le=50)
     temperature: float = Field(0.2, ge=0, le=1)
     history_limit: int = Field(20, ge=1, le=200)
     bot_enabled: bool = True
     escalation_enabled: bool = True
+
+    @field_validator("ignored_message_patterns")
+    @classmethod
+    def valid_ignored_patterns(cls, patterns):
+        for index, pattern in enumerate(patterns, 1):
+            try:
+                re.compile(pattern)
+            except (re.error, OverflowError, RecursionError):
+                raise ValueError(f"Некорректный шаблон автоматического сообщения в строке {index}.") from None
+        return patterns
 
 
 class ProviderInput(Schema):

@@ -45,11 +45,13 @@ export type Provider = {
 export type Settings = {
   system_prompt: string;
   knowledge_base: string;
+  ignored_message_patterns: string[];
+  max_bot_replies_per_session: number;
   temperature: number;
   history_limit: number;
   bot_enabled: boolean;
   escalation_enabled: boolean;
-  [key: string]: string | number | boolean;
+  [key: string]: string | number | boolean | string[];
 };
 export type Log = {
   id: number;

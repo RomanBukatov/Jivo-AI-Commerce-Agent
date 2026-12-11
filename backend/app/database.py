@@ -34,8 +34,13 @@ class Database:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             columns = await conn.exec_driver_sql("PRAGMA table_info(settings)")
-            if "knowledge_base" not in {column[1] for column in columns}:
+            names = {column[1] for column in columns}
+            if "knowledge_base" not in names:
                 await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN knowledge_base TEXT NOT NULL DEFAULT ''")
+            if "ignored_message_patterns" not in names:
+                await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN ignored_message_patterns JSON NOT NULL DEFAULT '[]'")
+            if "max_bot_replies_per_session" not in names:
+                await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN max_bot_replies_per_session INTEGER NOT NULL DEFAULT 5")
             settings = await conn.execute(insert(Settings).values(id=1).on_conflict_do_nothing())
             if settings.rowcount:
                 await conn.execute(insert(Provider).on_conflict_do_nothing(), [

@@ -492,7 +492,7 @@ function Prompt({ initial }: { initial: Settings }) {
       onSubmit={(e) => {
         e.preventDefault();
         void a.run(async () => {
-          await api("/settings", "PUT", {
+          const saved = await api<Settings>("/settings", "PUT", {
             system_prompt: prompt,
             knowledge_base: knowledgeBase,
             ignored_message_patterns: ignoredPatterns.split(/\r?\n/).filter((line) => line.trim() !== ""),
@@ -500,6 +500,12 @@ function Prompt({ initial }: { initial: Settings }) {
             temperature: temp,
             history_limit: limit,
           });
+          set(saved.system_prompt);
+          setKnowledgeBase(saved.knowledge_base);
+          setIgnoredPatterns(saved.ignored_message_patterns.join("\n"));
+          setReplyLimit(String(saved.max_bot_replies_per_session));
+          setTemp(saved.temperature);
+          setLimit(saved.history_limit);
           return "Правила ассистента сохранены.";
         });
       }}
@@ -572,7 +578,7 @@ function Prompt({ initial }: { initial: Settings }) {
         <label>
           Лимит ответов бота за диалог
           <span className="muted">
-            После этого количества ответов бот переведёт диалог на оператора. 0 — без ограничения.
+            По достижении лимита бот переведёт диалог на оператора, если перевод включён. 0 — без ограничения.
           </span>
           <input
             type="number"

@@ -10,6 +10,7 @@ from ..clients.base import UpstreamError
 from ..clients.jivo import JivoClient
 from ..database import session
 from ..models import Conversation, Message, Settings, SystemLog, now
+from ..schemas import MAX_IGNORED_PATTERNS, MAX_IGNORED_PATTERN_LENGTH, NESTED_QUANTIFIERS
 from ..security import verify
 from ..services.agent_service import handle_user_message, integrations
 from ..services.chat_text import ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, sanitize_chat_text
@@ -18,15 +19,26 @@ router = APIRouter()
 
 
 def ignores_message(patterns, text):
-    if text is None:
+    if text is None or len(text) > 1000:
         return False
-    for pattern in patterns:
+    for pattern in patterns[:MAX_IGNORED_PATTERNS]:
+        if not isinstance(pattern, str) or not 1 <= len(pattern) <= MAX_IGNORED_PATTERN_LENGTH:
+            continue
+        if NESTED_QUANTIFIERS.search(pattern):
+            continue
         try:
             if re.fullmatch(pattern, text):
                 return True
         except (re.error, OverflowError, RecursionError, TypeError):
             continue
     return False
+
+
+def unavailable_notice(conversation_id):
+    return select(Message.id).where(
+        Message.conversation_id == conversation_id, Message.role == "assistant",
+        Message.reply_to.is_(None), Message.content == OPERATOR_UNAVAILABLE_MESSAGE,
+    ).limit(1)
 
 
 @router.post("/webhooks/jivo")
@@ -72,12 +84,16 @@ async def webhook(request: Request, token: str = "", db=Depends(session)):
                          .on_conflict_do_nothing(index_elements=["external_message_id"]))
     elif event == "AGENT_UNAVAILABLE":
         db.add(SystemLog(level="warning", event="jivo.agent_unavailable", details={"conversation_id": conv.id}))
-        inviting = await db.scalar(select(Message.id).where(*pending, Message.escalated).limit(1))
-        if conv.status != "closed" and (conv.status != "waiting_operator" or inviting):
+        if conv.status != "closed":
+            notice_id = await db.scalar(unavailable_notice(conv.id))
             conv.status = "waiting_operator"
             conv.handed_off = False
-            await db.execute(update(Message).where(*pending).values(pending=False))
-            db.add(Message(conversation_id=conv.id, role="assistant", content=OPERATOR_UNAVAILABLE_MESSAGE, pending=True))
+            cancel = update(Message).where(*pending)
+            if notice_id is not None:
+                cancel = cancel.where(Message.id != notice_id)
+            await db.execute(cancel.values(pending=False))
+            if notice_id is None:
+                db.add(Message(conversation_id=conv.id, role="assistant", content=OPERATOR_UNAVAILABLE_MESSAGE, pending=True))
     else:
         if event == "AGENT_JOINED":
             conv.handed_off = True
@@ -100,7 +116,12 @@ async def process_one(app, conversation_id):
         settings = await db.get(Settings, 1)
         conv = await db.get(Conversation, msg.conversation_id)
         can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
+        event_id = str(uuid5(NAMESPACE_URL, f"{conv.jivo_chat_id}/{msg.created_at}/{msg.id}"))
         if msg.role == "user":
+            if can_handoff and conv.status == "waiting_operator" and await db.scalar(unavailable_notice(conv.id)):
+                await deliver(db, conv, msg, ("waiting_operator",), "INVITE_AGENT", event_id,
+                              integrations(app, settings).jivo.invite_agent)
+                return True
             if settings.bot_enabled and conv.status == "active" and msg.content:
                 pending_users = (await db.scalars(select(Message).where(
                     Message.conversation_id == conv.id, Message.role == "user", Message.pending,
@@ -141,7 +162,6 @@ async def process_one(app, conversation_id):
             can_handoff if msg.escalated else settings.bot_enabled)
         if delivery_enabled:
             client = integrations(app, settings).jivo
-            event_id = str(uuid5(NAMESPACE_URL, f"{conv.jivo_chat_id}/{msg.created_at}/{msg.id}"))
             note_id = str(uuid5(NAMESPACE_URL, event_id + "/BOT_MESSAGE")) if msg.escalated else event_id
             statuses = ("active", "waiting_operator", "escalated") if msg.escalated else (
                 ("waiting_operator",) if unavailable else ("active",))

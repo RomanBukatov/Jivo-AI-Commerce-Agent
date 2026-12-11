@@ -13,10 +13,12 @@ from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
 from backend.app.main import create_app
 from backend.app.models import Conversation, Message, Settings, SystemLog, now
+from backend.app.routers.webhooks import ignores_message
 from backend.app.services import agent_service
 from backend.app.services.agent_service import analogs_for_model, integrations
 from backend.app.services.chat_text import (
-    ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, REPLY_LIMIT_MESSAGE, sanitize_chat_text,
+    ATTACHMENT_MESSAGE, HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE, REPLY_LIMIT_MESSAGE,
+    REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text,
 )
 
 API = "/api/v1"
@@ -480,6 +482,23 @@ async def test_jivo_agent_unavailable_notifies_and_waits(env):
     assert conv["status"] == "waiting_operator" and not conv["handed_off"]
     assert (await api.get(API + "/logs?event=jivo.agent_unavailable")).json()
 
+    ext.invite_failures = 3
+    assert (await api.post(url, json=event("CLIENT_MESSAGE", "retry-failed"))).status_code == 200
+    await wait_until(lambda: ext.invite_failures == 0 and not app.state.background_tasks)
+    assert len(ext.sent) == 3
+
+    assert (await api.post(url, json=event("CLIENT_MESSAGE", "retry-ok"))).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 4 and not app.state.background_tasks)
+    assert ext.sent[-1]["event"] == "INVITE_AGENT"
+    assert (await api.post(url, json=event("AGENT_UNAVAILABLE", "still-unavailable"))).status_code == 200
+    assert (await api.post(url, json=event("CLIENT_MESSAGE", "retry-again"))).status_code == 200
+    await wait_until(lambda: len(ext.sent) == 5 and not app.state.background_tasks)
+    assert [message["event"] for message in ext.sent[2:]] == ["BOT_MESSAGE", "INVITE_AGENT", "INVITE_AGENT"]
+    history = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
+    assert [message["content"] for message in history if message["role"] == "assistant"] == [
+        HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE,
+    ]
+
 
 async def test_jivo_invite_failure_leaves_chat_eligible_for_retry(env):
     api, ext, _, app = env
@@ -494,6 +513,7 @@ async def test_jivo_invite_failure_leaves_chat_eligible_for_retry(env):
     assert failed["details"]["jivo_event"] == "INVITE_AGENT" and failed["details"]["status"] == 503
     assert (await api.post(url, json=event("CLIENT_MESSAGE", "next"))).status_code == 200
     await wait_until(lambda: ext.sent[-1]["event"] == "INVITE_AGENT" and not app.state.background_tasks)
+    assert ext.sent[-2]["message"]["text"] == HANDOFF_MESSAGE
     conv, = (await api.get(API + "/conversations")).json()
     assert conv["status"] == "escalated" and conv["handed_off"]
 
@@ -830,7 +850,7 @@ def test_sanitize_chat_text():
     assert sanitize_chat_text(f"**Товар**\n\n\n{url}\n`{url}`") == f"Товар\n\n{url}\n{url}"
 
 
-START_PATTERN = r"^/start(?: [0-9a-f]{64}| )?$"
+START_PATTERN = r"^/start(?: [0-9a-fA-F]{64}| )?$"
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -841,7 +861,7 @@ async def test_jivo_ignores_configured_auto_messages(env, enabled):
         "bot_enabled": enabled, "ignored_message_patterns": [START_PATTERN],
     })).status_code == 200
     token = app.state.config.jivo_webhook_token.get_secret_value()
-    for index, message in enumerate(("/start", "/start ", "/start " + "a0" * 32)):
+    for index, message in enumerate(("/start", "/start ", "/start " + "aB" * 32)):
         payload = event("CLIENT_MESSAGE", f"ignored-{index}")
         payload["message"]["text"] = message
         response = await api.post("/jivo/webhook", params={"secret": token}, json=payload)
@@ -913,24 +933,60 @@ async def test_playground_session_reply_limit(env, limit):
     assert (await playground(api))["reply"] == "Новая сессия"
 
 
-async def test_jivo_session_reply_limit_invites_operator(env):
+@pytest.mark.parametrize("escalation", [True, False])
+async def test_jivo_session_reply_limit_respects_escalation_setting(env, escalation):
     api, ext, _, app = env
     await provider(api)
-    await api.put(API + "/settings", json={"max_bot_replies_per_session": 2, "knowledge_base": "Условия магазина."})
+    await api.put(API + "/settings", json={
+        "max_bot_replies_per_session": 2, "knowledge_base": "Условия магазина.", "escalation_enabled": escalation,
+    })
     ext.llm = [reply("Ответ")] * 2
     token = app.state.config.jivo_webhook_token.get_secret_value()
-    for index, expected in enumerate((1, 2, 4)):
+    for index, expected in enumerate((1, 2, 4 if escalation else 3)):
         response = await api.post("/jivo/webhook", params={"secret": token}, json=event("CLIENT_MESSAGE", str(index)))
         assert response.status_code == 200
         await wait_until(lambda: len(ext.sent) == expected and not app.state.background_tasks)
-    assert [item["event"] for item in ext.sent] == ["BOT_MESSAGE", "BOT_MESSAGE", "BOT_MESSAGE", "INVITE_AGENT"]
-    assert ext.sent[-2]["message"]["text"] == REPLY_LIMIT_MESSAGE
+    events = ["BOT_MESSAGE"] * 3
+    if escalation:
+        events.append("INVITE_AGENT")
+    assert [item["event"] for item in ext.sent] == events
+    assert ext.sent[2]["message"]["text"] == (REPLY_LIMIT_MESSAGE if escalation else REPLY_LIMIT_NO_HANDOFF_MESSAGE)
     assert sum(req.url.path.endswith("/chat/completions") for req in ext.requests) == 2
     chat = (await api.get(API + "/conversations")).json()[0]
-    assert chat["status"] == "escalated"
+    assert chat["status"] == ("escalated" if escalation else "active")
+    assert chat["handed_off"] is escalation
     messages = (await api.get(API + f"/conversations/{chat['id']}")).json()["messages"]
-    assert messages[-1]["escalated"]
-    assert messages[-1]["tool_calls_json"][0]["arguments"] == {"reason": "reply_limit_reached"}
+    assert messages[-1]["escalated"] is escalation
+    assert messages[-1]["tool_calls_json"] == [{
+        "name": "transfer_to_operator", "arguments": {"reason": "reply_limit_reached"},
+        "result": {"transferred": escalation},
+    }]
+
+
+@pytest.mark.parametrize("patterns", [
+    ["a"] * 51, [""], ["a" * 501], ["(a+)+$"], ["(?:a*){2,}$"], ["(?:a{1,3})+$"],
+])
+async def test_ignored_message_pattern_limits_return_422(env, patterns):
+    api, _, _, _ = env
+    response = await api.put(API + "/settings", json={"ignored_message_patterns": patterns})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][:2] == ["body", "ignored_message_patterns"]
+    assert (await api.get(API + "/settings")).json()["ignored_message_patterns"] == []
+
+
+async def test_ignored_message_pattern_boundaries_are_accepted(env):
+    api, _, _, _ = env
+    patterns = ["a" * 500, " ", START_PATTERN] + ["a"] * 47
+    response = await api.put(API + "/settings", json={"ignored_message_patterns": patterns})
+    assert response.status_code == 200 and response.json()["ignored_message_patterns"] == patterns
+
+
+def test_ignores_message_bounds_matching_for_legacy_settings():
+    assert ignores_message(["a+"], "a" * 1000)
+    assert not ignores_message(["a+"], "a" * 1001)
+    assert not ignores_message(["(a+)+$"], "a" * 10)
+    assert not ignores_message(["a" * 501], "a" * 501)
+    assert not ignores_message(["b"] * 50 + ["a"], "a")
 
 
 async def test_reply_controls_validate_and_audit(env):

@@ -22,6 +22,9 @@ def https_url(value):
 URL = Annotated[str, AfterValidator(https_url)]
 Text = Annotated[str, Field(min_length=1, max_length=1000)]
 ProductId = Annotated[int, Field(gt=0, description="Числовой id товара из уже полученного результата search_catalog.")]
+MAX_IGNORED_PATTERNS = 50
+MAX_IGNORED_PATTERN_LENGTH = 500
+NESTED_QUANTIFIERS = re.compile(r"\([^)]*(?:[+*]|\{\d+,\d*\})[^)]*\)[+*?{]")
 
 
 class Schema(BaseModel):
@@ -43,7 +46,9 @@ class SettingsInput(Schema):
     cdek_client_secret: str = ""
     system_prompt: str = Field("", min_length=1, max_length=32000)
     knowledge_base: str = Field("", max_length=32000)
-    ignored_message_patterns: list[Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)]] = Field(default_factory=list)
+    ignored_message_patterns: list[Annotated[str, StringConstraints(
+        strip_whitespace=False, min_length=1, max_length=MAX_IGNORED_PATTERN_LENGTH,
+    )]] = Field(default_factory=list, max_length=MAX_IGNORED_PATTERNS)
     max_bot_replies_per_session: int = Field(5, ge=0, le=50)
     temperature: float = Field(0.2, ge=0, le=1)
     history_limit: int = Field(20, ge=1, le=200)
@@ -58,6 +63,8 @@ class SettingsInput(Schema):
                 re.compile(pattern)
             except (re.error, OverflowError, RecursionError):
                 raise ValueError(f"Некорректный шаблон автоматического сообщения в строке {index}.") from None
+            if NESTED_QUANTIFIERS.search(pattern):
+                raise ValueError(f"Вложенные квантификаторы в шаблоне автоматического сообщения в строке {index}.")
         return patterns
 
 

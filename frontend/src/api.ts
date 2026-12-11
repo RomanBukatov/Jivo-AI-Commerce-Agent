@@ -90,15 +90,21 @@ export const date = (s: string) =>
 export const chatName = (c: Chat) =>
   c.client_name || (c.source === "jivo" ? "Клиент" : "Песочница") + " №" + c.id;
 export const tokenKey = "commerce.access";
+const validationMessages = new Map([
+  ["ignored_message_patterns", "Проверьте шаблоны автоматических сообщений"],
+  ["max_bot_replies_per_session", "Лимит ответов должен быть от 0 до 50"],
+  ["knowledge_base", "База знаний превышает допустимый размер"],
+  ["system_prompt", "Проверьте системный промпт"],
+]);
 export class ApiError extends Error {
-  constructor(public status: number) {
+  constructor(public status: number, validationMessage?: string) {
     super(
       status === 401
         ? "Проверьте ключ доступа."
         : status === 409
           ? "Обновите страницу перед изменением статуса бота."
         : status === 422
-          ? "Проверьте заполненные поля."
+          ? validationMessage ?? "Проверьте заполненные поля."
           : status === 424
             ? "Провайдер не вернул список моделей. Проверьте сохранённый адрес и ключ доступа."
           : "Сервис временно недоступен. Попробуйте ещё раз.",
@@ -130,6 +136,14 @@ export async function api<T>(
       window.dispatchEvent(
         new CustomEvent("api-failure", { detail: response.status }),
       );
+    if (response.status === 422) {
+      const data = await response.json().catch(() => null);
+      const loc = data?.detail?.[0]?.loc;
+      const field = Array.isArray(loc)
+        ? loc.find((part) => typeof part === "string" && validationMessages.has(part))
+        : undefined;
+      throw new ApiError(response.status, validationMessages.get(field));
+    }
     throw new ApiError(response.status);
   }
   return response.json();

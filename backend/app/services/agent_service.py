@@ -15,7 +15,7 @@ from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
 from ..config import CHAT_GUIDANCE, CONSULTATION_RULES
 from ..models import Conversation, Message, Provider, Settings, now
-from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, sanitize_chat_text
+from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
 
 
@@ -248,9 +248,11 @@ async def handle_user_message(app, db, user, batch=None):
         Message.conversation_id == conv.id, Message.role == "assistant", ~Message.pending,
     )) if limit else 0
     if limit and reply_count >= limit:
-        text, provider, model, escalated = REPLY_LIMIT_MESSAGE, None, None, True
+        escalated = settings.escalation_enabled
+        text = REPLY_LIMIT_MESSAGE if escalated else REPLY_LIMIT_NO_HANDOFF_MESSAGE
+        provider = model = None
         trace = [{"name": "transfer_to_operator", "arguments": {"reason": "reply_limit_reached"},
-                  "result": {"transferred": True}}]
+                  "result": {"transferred": escalated}}]
     else:
         text, provider, model, trace, escalated = await generate_reply(app, db, conv, users, settings)
     # Acquire the write slot conditionally so that a human joining during generation wins.

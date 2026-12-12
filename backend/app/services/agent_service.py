@@ -99,7 +99,9 @@ async def execute(clients, name, args, settings):
     methods = {"search_catalog": clients.cscart.search_products, "get_product_instruction": clients.cscart.get_product,
                "find_product_analogs": clients.cscart.get_product_analogs, "track_cdek": clients.cdek.get_order_tracking}
     if name == "track_cdek":
-        return await methods[name](args["track_number"])
+        tracking = await methods[name](args["track_number"])
+        fields = ("cdek_number", "tracking_url", "status", "status_date", "city", "delivery_point")
+        return {key: tracking[key] for key in fields if tracking.get(key) is not None}
     return await methods[name](**args)
 
 
@@ -155,7 +157,7 @@ async def recent_client_history(db, conv):
         Conversation.source == "jivo", Conversation.client_id == conv.client_id,
         Conversation.created_at < conv.created_at, Message.created_at < conv.created_at,
         Message.created_at >= now() - timedelta(hours=2), Message.role.in_(("user", "assistant")),
-        ~Message.pending, Message.content != "",
+        ~Message.pending, Message.delivery_status == "delivered", Message.content != "",
     ).order_by(Message.created_at.desc(), Message.id.desc()).limit(4))
     return [{"role": row.role, "content": row.content} for row in reversed(rows.all())]
 
@@ -169,7 +171,8 @@ async def generate_reply(app, db, conv, users, settings):
     clients = integrations(app, settings)
     providers = (await db.scalars(select(Provider).where(Provider.enabled))).all()
     sequence = func.coalesce(Message.reply_to, Message.id)
-    query = select(Message).where(Message.conversation_id == conv.id, sequence < users[0].id)
+    query = select(Message).where(Message.conversation_id == conv.id, sequence < users[0].id,
+                                  Message.delivery_status == "delivered")
     history_limit = max(0, settings.history_limit - 1)
     rows = (await db.scalars(query.order_by(sequence.desc(), Message.id.desc()).limit(max(2, history_limit)))).all()
     messages = [{"role": m.role, "content": m.content} for m in reversed(rows[:history_limit])]
@@ -245,7 +248,7 @@ async def handle_user_message(app, db, user, batch=None):
         return None
     limit = settings.max_bot_replies_per_session
     reply_count = await db.scalar(select(func.count(Message.id)).where(
-        Message.conversation_id == conv.id, Message.role == "assistant", ~Message.pending,
+        Message.conversation_id == conv.id, Message.role == "assistant", Message.delivery_status == "delivered",
     )) if limit else 0
     if limit and reply_count >= limit:
         escalated = settings.escalation_enabled
@@ -271,7 +274,7 @@ async def handle_user_message(app, db, user, batch=None):
         return None
     answer = Message(conversation_id=conv.id, reply_to=user.id, role="assistant", content=text, provider_used=provider, model_used=model,
                      latency_ms=round((monotonic()-start)*1000), tool_calls_json=trace, escalated=escalated,
-                     pending=is_jivo)
+                     pending=is_jivo, delivery_status="pending" if is_jivo else "delivered")
     db.add(answer)
     await db.commit()
     return answer

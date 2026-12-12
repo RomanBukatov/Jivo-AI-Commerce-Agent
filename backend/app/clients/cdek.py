@@ -68,7 +68,11 @@ class CDEKClient(Client):
     async def get_order_tracking(self, cdek_number: str):
         payload = await self._get("/orders", {"cdek_number": cdek_number})
         order, history = latest_order(payload.get("entity"))
-        return await self._tracking_details(order, history) if order else {}
+        if not order:
+            return {}
+        number = str(order.get("cdek_number") or cdek_number)
+        return {"cdek_number": number, "tracking_url": tracking_url(number),
+                **await self._tracking_details(order, history)}
 
     async def get_order_by_im_number(self, im_number: str):
         if not im_number.strip():
@@ -96,6 +100,7 @@ class CDEKClient(Client):
                 points = []
             if points:
                 location = {**location, **(points[0].get("location") or {})}
-        return {"status": history[0].get("name") if history else None, "history": history,
-                "delivery_point": point, "city": location.get("city"), "address": location.get("address"),
+        current = history[0] if history else {}
+        return {"status": current.get("name"), "status_date": current.get("date_time"), "history": history,
+                "delivery_point": point, "city": location.get("city"),
                 "planned_delivery_date": order.get("planned_delivery_date") or order.get("planned_delivery_date_time") or order.get("delivery_date")}

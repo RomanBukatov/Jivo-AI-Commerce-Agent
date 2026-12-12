@@ -82,6 +82,7 @@ class Message(Base):
     escalated: Mapped[bool] = mapped_column(default=False)
     external_message_id: Mapped[str | None] = mapped_column(unique=True)
     pending: Mapped[bool] = mapped_column(default=False, index=True)
+    delivery_status: Mapped[str] = mapped_column(default="delivered", server_default="delivered")
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 

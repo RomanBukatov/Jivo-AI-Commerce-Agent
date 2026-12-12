@@ -2,7 +2,6 @@ import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack
 from time import monotonic
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -14,13 +13,26 @@ from ..config import DEFAULT_PROMPT
 from ..database import session
 from ..models import Conversation, Message, Provider, Settings, SystemLog, now
 from ..schemas import Playground, ProviderInput, SettingsInput
-from ..security import SECRETS, admin, record
+from ..security import SECRETS, admin, outbound_origin, record, validate_outbound_url
 from ..services.agent_service import handle_user_message, integrations
 from ..services.llm_router import LLMRouter, ProvidersUnavailable
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(admin)])
 PageSize = Query(default=50, ge=1, le=200)
 Offset = Query(default=0, ge=0)
+INTEGRATION_SECRETS = {
+    "cscart_url": "cscart_api_key",
+    "retailcrm_url": "retailcrm_api_key",
+    "jivo_endpoint_url": "jivo_bot_token",
+    "cdek_url": "cdek_client_secret",
+}
+
+
+def outbound_url(request, value, field, *location):
+    try:
+        return validate_outbound_url(value, app_env=request.app.state.config.app_env)
+    except ValueError:
+        raise HTTPException(422, detail=[{"loc": ["body", *location, field], "type": "value_error"}]) from None
 
 
 def audit(db, event, **details):
@@ -49,10 +61,10 @@ async def save_settings(body: SettingsInput, request: Request, db=Depends(sessio
             raise HTTPException(409, "Обновите страницу перед изменением статуса бота.")
         changes.pop("bot_enabled", None)
     changes = {key: value for key, value in changes.items() if key not in SECRETS or not value.startswith("****")}
-    for url_field, key_field in (("cscart_url", "cscart_api_key"), ("retailcrm_url", "retailcrm_api_key")):
-        if url_field in changes and key_field not in changes:
-            old, new = urlsplit(getattr(row, url_field)), urlsplit(changes[url_field])
-            if (old.hostname, old.port or 443) != (new.hostname, new.port or 443):
+    for url_field, key_field in INTEGRATION_SECRETS.items():
+        if url_field in changes:
+            changes[url_field] = outbound_url(request, changes[url_field], url_field)
+            if key_field not in changes and outbound_origin(getattr(row, url_field)) != outbound_origin(changes[url_field]):
                 changes[key_field] = ""
     for key, value in changes.items():
         setattr(row, key, value)
@@ -86,11 +98,14 @@ async def providers(db=Depends(session)):
 
 
 @router.put("/providers")
-async def save_providers(body: list[ProviderInput], db=Depends(session)):
+async def save_providers(body: list[ProviderInput], request: Request, db=Depends(session)):
     # PUT replaces the ordered collection atomically. Omit an ID to create a provider.
     existing = {p.id: p for p in await db.scalars(select(Provider))}
     seen = set()
-    for item in body:
+    for index, item in enumerate(body):
+        changes = item.model_dump(exclude={"id"})
+        changes["base_url"] = outbound_url(request, item.base_url, "base_url", index)
+        keep_key = "api_key" not in item.model_fields_set or item.api_key.startswith("****")
         if item.id is None:
             row = Provider()
             db.add(row)
@@ -99,11 +114,15 @@ async def save_providers(body: list[ProviderInput], db=Depends(session)):
             seen.add(item.id)
         else:
             raise HTTPException(422, "Unknown or repeated provider ID")
-        for key, value in item.model_dump(exclude={"id"}).items():
-            if key == "api_key" and (value.startswith("****") or (item.id and key not in item.model_fields_set)):
-                if not item.id:
-                    raise HTTPException(422, "Missing provider key")
-                continue
+        if keep_key and item.id is not None:
+            if (row.provider_type != item.provider_type
+                    or outbound_origin(row.base_url) != outbound_origin(changes["base_url"])):
+                changes["api_key"] = ""
+            else:
+                changes.pop("api_key")
+        elif item.api_key.startswith("****"):
+            raise HTTPException(422, "Missing provider key")
+        for key, value in changes.items():
             setattr(row, key, value)
     for pid in existing.keys() - seen:
         await db.delete(existing[pid])

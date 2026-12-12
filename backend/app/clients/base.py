@@ -27,11 +27,11 @@ class Client:
         self.cache[key] = monotonic() + 420, value
         return value
 
-    async def request(self, method, url, *, accept_statuses=(), **kwargs):
+    async def request(self, method, url, *, accept_statuses=(), attempts=3, **kwargs):
         service = type(self).__name__
         if not url.startswith("https://"):
             raise UpstreamError(service)
-        for attempt in range(3):
+        for attempt in range(attempts):
             start = monotonic()
             try:
                 response = await self.http.request(method, url, **kwargs)
@@ -44,7 +44,7 @@ class Client:
             })
             if 200 <= status < 300 or status in accept_statuses:
                 return response
-            if attempt == 2 or (status and status != 429 and status < 500):
+            if attempt == attempts - 1 or (status and status != 429 and status < 500):
                 raise UpstreamError(service, status)
             await asyncio.sleep(0.15 * 2 ** attempt)
 

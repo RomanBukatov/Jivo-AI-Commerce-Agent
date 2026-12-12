@@ -51,7 +51,7 @@ class JivoClient(Client):
                    "event": "BOT_MESSAGE" if text is not None else "INVITE_AGENT"}
         if text is not None:
             payload["message"] = {"type": "TEXT", "text": text, "timestamp": int(time())}
-        response = await self.request("POST", self.endpoint(), json=payload)
+        response = await self.request("POST", self.endpoint(), json=payload, attempts=1 if text is not None else 3)
         return response.status_code
 
     async def send_bot_message(self, chat_id, client_id, text, event_id):

@@ -77,6 +77,7 @@ export const toolNames: Record<string, string> = {
 export const statusNames: Record<string, string> = {
   active: "Активен",
   escalated: "Передан оператору",
+  operator_joined: "Оператор подключился",
   waiting_operator: "Ожидает оператора",
   closed: "Закрыт",
 };

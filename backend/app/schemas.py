@@ -1,25 +1,15 @@
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 def utc_timestamp(value: datetime):
     return (value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)).isoformat()
 
 
-def https_url(value):
-    if value:
-        url = urlsplit(value)
-        if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment or url.port == 0:
-            raise ValueError("Expected an HTTPS API base URL")
-    return value.rstrip("/")
-
-
-URL = Annotated[str, AfterValidator(https_url)]
 Text = Annotated[str, Field(min_length=1, max_length=1000)]
 ProductId = Annotated[int, Field(gt=0, description="Числовой id товара из уже полученного результата search_catalog.")]
 MAX_IGNORED_PATTERNS = 50
@@ -33,15 +23,15 @@ class Schema(BaseModel):
 
 class SettingsInput(Schema):
     id: Literal[1] = Field(1, exclude=True)
-    jivo_endpoint_url: URL = ""
+    jivo_endpoint_url: str = ""
     jivo_bot_token: str = ""
-    cscart_url: URL = ""
+    cscart_url: str = ""
     cscart_email: str = ""
     cscart_api_key: str = ""
-    retailcrm_url: URL = ""
+    retailcrm_url: str = ""
     retailcrm_api_key: str = ""
     retailcrm_site: str = ""
-    cdek_url: URL = ""
+    cdek_url: str = ""
     cdek_client_id: str = ""
     cdek_client_secret: str = ""
     system_prompt: str = Field("", min_length=1, max_length=32000)
@@ -73,7 +63,7 @@ class ProviderInput(Schema):
     id: int | None = None
     provider_type: Literal["openai", "anthropic", "deepseek", "qwen", "glm", "openai_compatible"]
     name: Text
-    base_url: Annotated[URL, Field(min_length=1)]
+    base_url: Annotated[str, Field(min_length=1)]
     api_key: str = ""
     model: Text
     priority: int = Field(0, ge=0)

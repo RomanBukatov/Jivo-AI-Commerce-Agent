@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 from backend.app.clients.base import UpstreamError
 from backend.app.clients.cscart import CSCartClient
 from backend.app.config import Config
+from backend.app.database import Database
 from backend.app.main import create_app
 from backend.app.models import Conversation, Message, Settings, SystemLog, now
 from backend.app.routers.webhooks import ignores_message
@@ -51,6 +52,7 @@ class External:
         self.crm_phone = "0000000000"
         self.crm_delivery_name = "Партнёрская доставка"
         self.invite_failures = 0
+        self.bot_message_hook = None
 
     async def __call__(self, req):
         self.requests.append(req)
@@ -96,6 +98,10 @@ class External:
         elif path.startswith("/bot/"):
             if req.method == "POST":
                 payload = json.loads(req.content)
+                if payload["event"] == "BOT_MESSAGE" and self.bot_message_hook:
+                    response = await self.bot_message_hook()
+                    if response is not None:
+                        return response
                 if payload["event"] == "INVITE_AGENT" and self.invite_failures:
                     self.invite_failures -= 1
                     return httpx.Response(503)
@@ -336,7 +342,7 @@ async def test_cdek_refresh_and_point(env):
     old = clients.cdek.token
     ext.failures = [401]
     result = await clients.cdek.get_order_tracking("test-track")
-    assert result["status"] == "В пути" and result["address"] == "Тестовый ПВЗ"
+    assert result["status"] == "В пути" and "address" not in result
     assert result["planned_delivery_date"] == "2026-01-02"
     assert old != clients.cdek.token
     await clients.cdek.get_order_tracking("test-track")
@@ -470,8 +476,8 @@ async def test_jivo_attachment_with_null_text(env, paused):
 async def test_jivo_agent_unavailable_notifies_and_waits(env):
     api, ext, _, app = env
     url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
-    await api.patch(API + "/settings", json={"bot_enabled": False})
-    await api.post(url, json=event("CLIENT_MESSAGE"))
+    payload = {**event("CLIENT_MESSAGE"), "message": {"type": "PHOTO", "text": None}}
+    await api.post(url, json=payload)
     await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
     payload = event("AGENT_UNAVAILABLE", "unavailable")
     assert (await api.post(url, json=payload)).status_code == 200
@@ -496,7 +502,7 @@ async def test_jivo_agent_unavailable_notifies_and_waits(env):
     assert [message["event"] for message in ext.sent[2:]] == ["BOT_MESSAGE", "INVITE_AGENT", "INVITE_AGENT"]
     history = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
     assert [message["content"] for message in history if message["role"] == "assistant"] == [
-        HANDOFF_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE,
+        ATTACHMENT_MESSAGE, OPERATOR_UNAVAILABLE_MESSAGE,
     ]
 
 
@@ -538,15 +544,15 @@ async def test_jivo_webhook_alias_when_paused(env, escalation, endpoint):
     if escalation and endpoint:
         await wait_until(lambda: ext.sent)
         await wait_until(lambda: not app.state.background_tasks)
-        assert [message["event"] for message in ext.sent] == ["BOT_MESSAGE", "INVITE_AGENT"]
-        assert [str(req.url) for req in ext.requests] == [endpoint, endpoint]
+        assert [message["event"] for message in ext.sent] == ["INVITE_AGENT"]
+        assert [str(req.url) for req in ext.requests] == [endpoint]
         conv = (await api.get(API + "/conversations")).json()[0]
         assert conv["status"] == "escalated"
     else:
         assert conv["status"] == "active" and not ext.requests
 
 
-@pytest.mark.parametrize("kind,status", [("AGENT_JOINED", "escalated"), ("CHAT_CLOSED", "closed")])
+@pytest.mark.parametrize("kind,status", [("AGENT_JOINED", "operator_joined"), ("CHAT_CLOSED", "closed")])
 async def test_operator_interrupts_inflight_turn(env, kind, status):
     api, ext, _, app = env
     await provider(api)
@@ -563,6 +569,166 @@ async def test_operator_interrupts_inflight_turn(env, kind, status):
     assert conv["status"] == status
     messages = (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
     assert [m["role"] for m in messages] == ["user", "user"] and not ext.sent
+
+
+async def test_operator_join_cancels_bot_retry_and_late_unavailable(env):
+    api, ext, _, app = env
+    await provider(api)
+    await api.patch(API + "/settings", json={"knowledge_base": "fixture"})
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    attempts = 0
+
+    async def send():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            assert (await api.post(url, json=event("AGENT_JOINED", "joined"))).status_code == 200
+            assert (await api.post(url, json=event("AGENT_UNAVAILABLE", "late"))).status_code == 200
+            return httpx.Response(503)
+
+    ext.bot_message_hook = send
+    ext.llm = [reply("fixture reply")]
+    await api.post(url, json=event("CLIENT_MESSAGE"))
+    await wait_until(lambda: attempts and not app.state.background_tasks)
+    conv, = (await api.get(API + "/conversations")).json()
+    assert conv["status"] == "operator_joined" and conv["handed_off"]
+    assert attempts == 1 and not ext.sent
+
+
+async def test_failed_delivery_is_absent_from_reply_limit_and_history(env):
+    api, ext, _, app = env
+    await provider(api)
+    await api.patch(API + "/settings", json={"knowledge_base": "fixture", "max_bot_replies_per_session": 1})
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    async def fail():
+        return httpx.Response(400)
+
+    ext.bot_message_hook = fail
+    ext.llm = [reply("undelivered fixture"), reply("delivered fixture")]
+    await api.post(url, json=event("CLIENT_MESSAGE", "first"))
+    async def messages():
+        conv, = (await api.get(API + "/conversations")).json()
+        return (await api.get(API + f"/conversations/{conv['id']}")).json()["messages"]
+    await wait_until(lambda: len(ext.llm) == 1 and not app.state.background_tasks)
+    assert (await messages())[-1]["delivery_status"] == "failed"
+    ext.bot_message_hook = None
+    await api.post(url, json=event("CLIENT_MESSAGE", "second"))
+    await wait_until(lambda: bool(ext.sent) and not app.state.background_tasks)
+    assert ext.sent[0]["message"]["text"] == "delivered fixture"
+    last_request = [req for req in ext.requests if req.url.path.endswith("/chat/completions")][-1]
+    assert "undelivered fixture" not in last_request.content.decode()
+    assert (await messages())[-1]["delivery_status"] == "delivered"
+
+
+async def test_delivery_status_migration_is_idempotent(tmp_path):
+    database = Database(tmp_path / "legacy.db")
+    try:
+        await database.initialize()
+        async with database.session() as db:
+            conv = Conversation(source="jivo")
+            db.add(conv)
+            await db.flush()
+            db.add_all([Message(conversation_id=conv.id, role="assistant", content="old"),
+                        Message(conversation_id=conv.id, role="assistant", content="queued", pending=True)])
+            await db.commit()
+        async with database.engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE messages DROP COLUMN delivery_status")
+        await database.initialize()
+        await database.initialize()
+        async with database.session() as db:
+            statuses = await db.scalars(select(Message.delivery_status).order_by(Message.id))
+            assert list(statuses) == ["delivered", "pending"]
+    finally:
+        await database.engine.dispose()
+
+
+async def test_paused_unavailable_reinvites_silently(env):
+    api, ext, _, app = env
+    await api.patch(API + "/settings", json={"bot_enabled": False})
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    await api.post(url, json=event("CLIENT_MESSAGE"))
+    await wait_until(lambda: len(ext.sent) == 1 and not app.state.background_tasks)
+    await api.post(url, json=event("AGENT_UNAVAILABLE"))
+    await api.post(url, json=event("CLIENT_MESSAGE", "retry"))
+    await wait_until(lambda: len(ext.sent) >= 2 and not app.state.background_tasks)
+    assert [message["event"] for message in ext.sent] == ["INVITE_AGENT", "INVITE_AGENT"]
+
+
+@pytest.mark.parametrize("field", ["jivo_endpoint_url", "cscart_url", "retailcrm_url", "cdek_url"])
+async def test_integration_urls_reject_loopback(env, field):
+    api, _, _, _ = env
+    response = await api.patch(API + "/settings", json={field: "https://127.0.0.1"})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", field]
+
+
+@pytest.mark.parametrize("change", [{"base_url": "https://next.invalid/v1"}, {"provider_type": "anthropic"}])
+async def test_provider_destination_change_clears_key(env, change):
+    api, _, _, _ = env
+    row, = await provider(api)
+    blocked = await api.put(API + "/providers", json=[{**row, "base_url": "https://127.0.0.1"}])
+    assert blocked.status_code == 422
+    assert (await api.get(API + "/providers")).json() == [row]
+    same_origin = await api.put(API + "/providers", json=[{**row, "base_url": HOST + ":443/new-path"}])
+    assert same_origin.json()[0]["api_key"] == "********"
+    result = await api.put(API + "/providers", json=[{**same_origin.json()[0], **change}])
+    assert result.json()[0]["api_key"] == ""
+
+
+@pytest.mark.parametrize("field,secret", [("jivo_endpoint_url", "jivo_bot_token"), ("cdek_url", "cdek_client_secret")])
+async def test_integration_destination_change_clears_key(env, field, secret):
+    api, _, _, _ = env
+    masked = (await api.get(API + "/settings")).json()[secret]
+    result = await api.patch(API + "/settings", json={field: "https://next.invalid", secret: masked})
+    assert result.json()[secret] == ""
+    result = await api.patch(API + "/settings", json={field: HOST, secret: "explicit-fixture-secret"})
+    assert result.json()[secret] == "********"
+
+
+async def test_track_cdek_only_returns_minimal_fields(env, monkeypatch):
+    _, _, clients, _ = env
+
+    async def tracking(number):
+        return {"cdek_number": number, "tracking_url": HOST, "status": "fixture", "status_date": "2026-01-01",
+                "city": "fixture", "delivery_point": None, "address": "private fixture", "history": [{"internal": True}]}
+
+    monkeypatch.setattr(clients.cdek, "get_order_tracking", tracking)
+    result = await agent_service.execute(clients, "track_cdek", {"track_number": "fixture"}, clients.cdek.s)
+    assert set(result) == {"cdek_number", "tracking_url", "status", "status_date", "city"}
+
+
+async def test_llm_whitespace_uses_next_provider(env):
+    api, ext, _, _ = env
+    await provider(api, ("openai", "glm"))
+    await api.patch(API + "/settings", json={"knowledge_base": "fixture"})
+    ext.llm = [reply(" \n\t"), reply("fallback fixture")]
+    result = await playground(api)
+    assert result["provider_used"] == "glm" and result["reply"] == "fallback fixture"
+
+
+async def test_disabled_card_with_positive_amount_is_not_in_stock(env, monkeypatch):
+    _, _, clients, _ = env
+
+    async def get(*args, **kwargs):
+        return {**PRODUCT, "status": "D"}
+
+    monkeypatch.setattr(clients.cscart, "_get", get)
+    assert (await clients.cscart.get_product(7))["in_stock"] is False
+
+
+async def test_crm_courier_reference_can_fail_independently(env, monkeypatch):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "courier", "data": {"courierId": 8}}
+    original = clients.retailcrm.reference
+
+    async def reference(name):
+        if name == "couriers":
+            raise UpstreamError("RetailCRMClient", 503)
+        return await original(name)
+
+    monkeypatch.setattr(clients.retailcrm, "reference", reference)
+    order, = await clients.retailcrm.find_orders(order_number="demo")
+    assert order["status"] and order["items"] and order["courier"] is None
 
 
 async def test_admin_roundtrip_and_checks(env):
@@ -754,8 +920,8 @@ async def test_jivo_start_when_paused_invites_operator(env):
     payload["message"]["text"] = "/start abc123"
     url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
     assert (await api.post(url, json=payload)).status_code == 200
-    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
-    assert [item["event"] for item in ext.sent] == ["BOT_MESSAGE", "INVITE_AGENT"]
+    await wait_until(lambda: len(ext.sent) == 1 and not app.state.background_tasks)
+    assert [item["event"] for item in ext.sent] == ["INVITE_AGENT"]
     assert all(req.url.path.startswith("/bot/") for req in ext.requests)
 
 
@@ -896,14 +1062,14 @@ async def test_playground_cleanup_preserves_jivo(env):
     await api.put(API + "/settings", json={"bot_enabled": False})
     token = app.state.config.jivo_webhook_token.get_secret_value()
     assert (await api.post("/jivo/webhook", params={"secret": token}, json=event("CLIENT_MESSAGE"))).status_code == 200
-    await wait_until(lambda: len(ext.sent) == 2 and not app.state.background_tasks)
+    await wait_until(lambda: len(ext.sent) == 1 and not app.state.background_tasks)
     jivo = (await api.get(API + "/conversations", params={"source": "jivo"})).json()[0]
     result = await playground(api)
     assert (await api.delete(API + "/playground/conversations", headers={"Authorization": ""})).status_code == 401
     assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 1}
     assert (await api.get(API + f"/conversations/{result['conversation_id']}")).status_code == 404
     retained = (await api.get(API + f"/conversations/{jivo['id']}")).json()
-    assert retained["messages"][1]["content"] == HANDOFF_MESSAGE and retained["status"] == "escalated"
+    assert [message["role"] for message in retained["messages"]] == ["user"] and retained["status"] == "escalated"
     assert (await api.delete(API + "/playground/conversations")).json() == {"deleted": 0}
 
 

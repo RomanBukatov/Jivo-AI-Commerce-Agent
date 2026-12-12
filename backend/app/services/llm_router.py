@@ -180,7 +180,7 @@ class LLMRouter:
                         raise ValueError("invalid tool call")
                     if not isinstance(json.loads(call["function"]["arguments"]), dict):
                         raise ValueError("invalid tool arguments")
-                if not text and not calls:
+                if not (text or "").strip() and not calls:
                     raise ValueError("empty completion")
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
                 p.last_health = "error"

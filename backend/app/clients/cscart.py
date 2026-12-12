@@ -117,7 +117,7 @@ class CSCartClient(Client):
                 url = storefront_url
         return {"id": pid, "code": p.get("product_code"), "name": clean(p.get("product")),
                 "price": p.get("price"), "amount": p.get("amount"), "status": p.get("status"),
-                "in_stock": available(p), "url": url}
+                "in_stock": p.get("status") == "A" and available(p), "url": url}
 
     async def search_products(self, query: str, limit: int = 8):
         sku = query.strip() if SKU.fullmatch(query.strip()) else None

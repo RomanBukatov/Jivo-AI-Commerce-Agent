@@ -101,10 +101,14 @@ class RetailCRMClient(Client):
             courier = None
             cid = data.get("courierId") or delivery.get("courierId")
             if cid and category == "courier":
-                couriers = await self.reference("couriers")
-                person = next((c for c in values(couriers) if str(c.get("id")) == str(cid)), {})
-                courier = {"name": person.get("name") or " ".join(filter(None, (person.get("firstName"), person.get("lastName")))),
-                           "phone": person.get("phone")}
+                try:
+                    couriers = await self.reference("couriers")
+                except UpstreamError:
+                    pass
+                else:
+                    person = next((c for c in values(couriers) if str(c.get("id")) == str(cid)), {})
+                    courier = {"name": person.get("name") or " ".join(filter(None, (person.get("firstName"), person.get("lastName")))),
+                               "phone": person.get("phone")}
             items = [{"name": i.get("productName") or (i.get("offer") or {}).get("name"), "quantity": i.get("quantity")}
                      for i in order.get("items", [])]
             result.append({"id": order.get("id"), "number": order.get("number"), "status": status, "items": items, "delivery_method": method,

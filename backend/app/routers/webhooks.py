@@ -3,7 +3,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from ..clients.base import UpstreamError
@@ -39,6 +39,12 @@ def unavailable_notice(conversation_id):
         Message.conversation_id == conversation_id, Message.role == "assistant",
         Message.reply_to.is_(None), Message.content == OPERATOR_UNAVAILABLE_MESSAGE,
     ).limit(1)
+
+
+def cancel_pending(query):
+    return query.values(pending=False, delivery_status=case(
+        (Message.delivery_status == "pending", "failed"), else_=Message.delivery_status,
+    ))
 
 
 @router.post("/webhooks/jivo")
@@ -83,23 +89,28 @@ async def webhook(request: Request, token: str = "", db=Depends(session)):
                          (conv.status == "waiting_operator" and can_handoff), external_message_id=external_id)
                          .on_conflict_do_nothing(index_elements=["external_message_id"]))
     elif event == "AGENT_UNAVAILABLE":
+        if conv.status in {"closed", "operator_joined"}:
+            await db.rollback()
+            return {"ok": True}
         db.add(SystemLog(level="warning", event="jivo.agent_unavailable", details={"conversation_id": conv.id}))
-        if conv.status != "closed":
-            notice_id = await db.scalar(unavailable_notice(conv.id))
-            conv.status = "waiting_operator"
-            conv.handed_off = False
-            cancel = update(Message).where(*pending)
-            if notice_id is not None:
-                cancel = cancel.where(Message.id != notice_id)
-            await db.execute(cancel.values(pending=False))
-            if notice_id is None:
-                db.add(Message(conversation_id=conv.id, role="assistant", content=OPERATOR_UNAVAILABLE_MESSAGE, pending=True))
+        notice_id = await db.scalar(unavailable_notice(conv.id))
+        conv.status = "waiting_operator"
+        conv.handed_off = False
+        cancel = update(Message).where(*pending)
+        if settings.bot_enabled and notice_id is not None:
+            cancel = cancel.where(Message.id != notice_id)
+        await db.execute(cancel_pending(cancel))
+        if settings.bot_enabled and notice_id is None:
+            db.add(Message(conversation_id=conv.id, role="assistant", content=OPERATOR_UNAVAILABLE_MESSAGE,
+                           pending=True, delivery_status="pending"))
     else:
-        if event == "AGENT_JOINED":
-            conv.handed_off = True
         if conv.status != "closed":
-            conv.status = "closed" if event == "CHAT_CLOSED" else "escalated"
-        await db.execute(update(Message).where(*pending).values(pending=False))
+            if event == "AGENT_JOINED":
+                conv.status = "operator_joined"
+                conv.handed_off = True
+            else:
+                conv.status = "closed"
+        await db.execute(cancel_pending(update(Message).where(*pending)))
     conv.updated_at = now()
     await db.commit()
     request.app.state.wake.set()
@@ -118,8 +129,10 @@ async def process_one(app, conversation_id):
         can_handoff = settings.escalation_enabled and bool(settings.jivo_endpoint_url)
         event_id = str(uuid5(NAMESPACE_URL, f"{conv.jivo_chat_id}/{msg.created_at}/{msg.id}"))
         if msg.role == "user":
-            if can_handoff and conv.status == "waiting_operator" and await db.scalar(unavailable_notice(conv.id)):
-                await deliver(db, conv, msg, ("waiting_operator",), "INVITE_AGENT", event_id,
+            if can_handoff and (not settings.bot_enabled or (
+                conv.status == "waiting_operator" and await db.scalar(unavailable_notice(conv.id))
+            )) and conv.status in {"active", "waiting_operator"}:
+                await deliver(db, conv, msg, (conv.status,), "INVITE_AGENT", event_id,
                               integrations(app, settings).jivo.invite_agent)
                 return True
             if settings.bot_enabled and conv.status == "active" and msg.content:
@@ -152,7 +165,7 @@ async def process_one(app, conversation_id):
                 if claim.rowcount:
                     note = HANDOFF_MESSAGE if msg.content else ATTACHMENT_MESSAGE
                     db.add(Message(conversation_id=conv.id, reply_to=msg.id, role="assistant", escalated=True,
-                                   content=note, pending=True))
+                                   content=note, pending=True, delivery_status="pending"))
             else:
                 msg.pending = False
             await db.commit()
@@ -163,36 +176,51 @@ async def process_one(app, conversation_id):
         if delivery_enabled:
             client = integrations(app, settings).jivo
             note_id = str(uuid5(NAMESPACE_URL, event_id + "/BOT_MESSAGE")) if msg.escalated else event_id
-            statuses = ("active", "waiting_operator", "escalated") if msg.escalated else (
+            statuses = ("active", "waiting_operator") if msg.escalated else (
                 ("waiting_operator",) if unavailable else ("active",))
-            if settings.bot_enabled or msg.content != ATTACHMENT_MESSAGE:
+            if settings.bot_enabled and msg.delivery_status == "pending":
                 await deliver(db, conv, msg, statuses, "BOT_MESSAGE", note_id,
                               client.send_bot_message, sanitize_chat_text(msg.content))
             if msg.escalated:
                 await deliver(db, conv, msg, statuses, "INVITE_AGENT", event_id, client.invite_agent)
-        msg.pending = False
+        await db.execute(cancel_pending(update(Message).where(Message.id == msg.id, Message.pending)))
         await db.commit()
         return True
 
 
 async def deliver(db, conv, msg, statuses, event, event_id, send, *args):
-    await db.commit()
     eligible = select(Message.id).join(Conversation).where(
         Message.id == msg.id, Message.pending, Conversation.status.in_(statuses))
-    if not await db.scalar(eligible):
-        return
-    try:
-        status = await send(conv.jivo_chat_id, conv.client_id, *args, event_id)
-        outcome, level = "jivo.delivery_ok", "info"
-    except UpstreamError as exc:
-        status = exc.status
-        outcome, level = "jivo.delivery_failed", "error"
+    is_bot_message = event == "BOT_MESSAGE"
+    if is_bot_message:
+        eligible = eligible.where(select(Settings.bot_enabled).where(Settings.id == 1).scalar_subquery())
+    attempts = 3 if is_bot_message else 1
+    for attempt in range(attempts):
+        await db.commit()
+        if not await db.scalar(eligible):
+            return
+        try:
+            status = await send(conv.jivo_chat_id, conv.client_id, *args, event_id)
+            outcome, level = "jivo.delivery_ok", "info"
+            break
+        except UpstreamError as exc:
+            status = exc.status
+            outcome, level = "jivo.delivery_failed", "error"
+            retryable = not status or status == 429 or status >= 500
+            if not retryable or attempt == attempts - 1:
+                break
+            await db.commit()
+            await asyncio.sleep(0.15 * 2 ** attempt)
     if event == "INVITE_AGENT":
         invited = level == "info"
         await db.execute(update(Conversation).where(Conversation.id == conv.id, eligible.exists())
                          .values(status="escalated" if invited else "waiting_operator", handed_off=invited,
                                  updated_at=now()))
         msg.pending = False
+    else:
+        msg.delivery_status = "delivered" if level == "info" else "failed"
+        if not msg.escalated:
+            msg.pending = False
     db.add(SystemLog(level=level, event=outcome, details={
         "conversation_id": conv.id, "jivo_chat_id": conv.jivo_chat_id, "message_id": msg.id,
         "jivo_event": event, "event_id": event_id, "status": status,

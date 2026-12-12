@@ -41,6 +41,10 @@ class Database:
                 await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN ignored_message_patterns JSON NOT NULL DEFAULT '[]'")
             if "max_bot_replies_per_session" not in names:
                 await conn.exec_driver_sql("ALTER TABLE settings ADD COLUMN max_bot_replies_per_session INTEGER NOT NULL DEFAULT 5")
+            columns = await conn.exec_driver_sql("PRAGMA table_info(messages)")
+            if not any(column[1] == "delivery_status" for column in columns):
+                await conn.exec_driver_sql("ALTER TABLE messages ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'delivered'")
+                await conn.exec_driver_sql("UPDATE messages SET delivery_status = 'pending' WHERE pending AND role = 'assistant'")
             settings = await conn.execute(insert(Settings).values(id=1).on_conflict_do_nothing())
             if settings.rowcount:
                 await conn.execute(insert(Provider).on_conflict_do_nothing(), [

@@ -90,6 +90,8 @@ class External:
         self.cdek_im_number = None
         self.cdek_entity = None
         self.crm_number = "demo"
+        self.crm_orders = None
+        self.crm_statuses = {"ready": {"code": "ready", "name": "Готов"}}
         self.shipments = None
         self.shipment_ids = None
         self.crm_phone = "0000000000"
@@ -126,12 +128,14 @@ class External:
                 return httpx.Response(403)
             data = {"shipment_ids": self.shipment_ids}
         elif path == "/api/v5/orders":
-            data = {"orders": [{"id": 7, "number": self.crm_number, "status": "ready", "phone": self.crm_phone, "items": [{"quantity": 2, "productName": "Образец"}],
-                    "totalSumm": 240, "delivery": self.crm_delivery}]}
+            orders = self.crm_orders if self.crm_orders is not None else [
+                {"id": 7, "number": self.crm_number, "status": "ready", "phone": self.crm_phone,
+                 "items": [{"quantity": 2, "productName": "Образец"}], "totalSumm": 240, "delivery": self.crm_delivery}]
+            data = {"orders": orders}
         elif path.endswith("/reference/delivery-types"):
             data = {"deliveryTypes": {"custom": {"code": "custom", "name": self.crm_delivery_name}}}
         elif path.endswith("/reference/statuses"):
-            data = {"statuses": {"ready": {"code": "ready", "name": "Готов"}}}
+            data = {"statuses": self.crm_statuses}
         elif path.endswith("/reference/couriers"):
             data = {"couriers": [{"id": 8, "firstName": "Курьер", "phone": "0000000000"}]}
         elif path.endswith("/oauth/token"):
@@ -371,6 +375,31 @@ async def test_crm_cdek_reference_name_and_double_phone(env):
         assert order["delivery_category"] == "cdek" and order["delivery_type"] == "СДЭК"
         assert order["tracking_url"].endswith("order_id=demo")
     assert await clients.retailcrm.find_orders(phone="89020000000") == []
+
+
+@pytest.mark.parametrize(("has_active", "order_number", "expected"), [
+    (True, None, "306552"),
+    (False, None, "304541"),
+    (True, "304543", "304543"),
+])
+async def test_crm_phone_lookup_prefers_active_or_latest_order(env, has_active, order_number, expected):
+    _, ext, clients, _ = env
+    ext.crm_phone = "79990001122"
+    ext.crm_statuses = {code: {"code": code, "group": group, "name": code}
+                        for code, group in [("paid", "approval"), ("complete", "complete"),
+                                            ("paid-to-courier", "complete"), ("cancel-other", "cancel")]}
+    rows = [(130, "304543", "2026-02-20", "complete"),
+            (12, "304542", "2026-03-01", "complete"),
+            (21, "304541", "2026-03-01", "complete")]
+    if has_active:
+        rows.extend([(140, "306552", "2026-04-01", "paid"),
+                     (141, "306553", "2026-04-02", "cancel-other"),
+                     (142, "306554", "2026-04-03", "paid-to-courier")])
+    ext.crm_orders = [{"id": identifier, "number": number, "createdAt": date, "status": status,
+                       "phone": ext.crm_phone} for identifier, number, date, status in rows]
+    orders = await agent_service.execute(clients, "get_order_status",
+                                         {"phone": "89990001122", "order_number": order_number}, clients.retailcrm.s)
+    assert [order["number"] for order in orders] == [expected]
 
 
 async def test_cdek_list_uses_latest_active_invoice(env):

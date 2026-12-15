@@ -14,7 +14,7 @@ from ..clients.cdek import CDEKClient, tracking_url
 from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
-from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
+from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, PHONE_ORDER_GUIDANCE, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
 from ..models import Conversation, Message, Provider, Settings, now
 from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
@@ -208,6 +208,8 @@ async def generate_reply(app, db, conv, users, settings):
         system += f"\n\n{CONSULTATION_RULES}"
     if CHAT_GUIDANCE not in settings.system_prompt:
         system += f"\n\n{CHAT_GUIDANCE}"
+    if PHONE_ORDER_GUIDANCE not in settings.system_prompt:
+        system += f"\n\n{PHONE_ORDER_GUIDANCE}"
     faq = settings.knowledge_base.strip()
     if faq:
         system += ("\n\nБаза знаний магазина. По общим условиям можно отвечать прямо из этой базы. "

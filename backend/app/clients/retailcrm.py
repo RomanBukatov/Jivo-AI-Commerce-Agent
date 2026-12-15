@@ -73,19 +73,29 @@ class RetailCRMClient(Client):
             params["filter[customer]"] = digits
         if site:
             params["filter[sites][]"] = site
-        orders = (await self._get("orders", params))["orders"]
-        statuses = await self.reference("statuses")
+        payload = await self._get("orders", params)
+        orders = payload["orders"]
+        phone_lookup = bool(digits and not order_number)
+        if phone_lookup:
+            page_count = (payload.get("pagination") or {}).get("totalPageCount", 1)
+            for page in range(2, page_count + 1):
+                orders.extend((await self._get("orders", {**params, "page": page}))["orders"])
+        orders = [order for order in orders
+                  if (not order_number or str(order.get("number")) == order_number)
+                  and (not digits or digits in {normalize_phone(part) for key in ("phone", "additionalPhone")
+                                                for part in re.split(r"[,;/?|\n]+", order.get(key) or "")})]
+        statuses = {status["code"]: status for status in values(await self.reference("statuses"))}
+        if phone_lookup and orders:
+            closed = {"complete", "cancel"}
+            active = [order for order in orders if order.get("status") not in closed
+                      and statuses.get(order.get("status"), {}).get("group") not in closed]
+            orders = active or [max(orders, key=lambda order: (order.get("createdAt") or "", int(order.get("id") or 0)))]
         try:
             types = {item["code"]: item for item in values(await self.reference("delivery-types"))}
         except (UpstreamError, KeyError):
             types = {}
         result = []
         for order in orders:
-            if order_number and str(order.get("number")) != order_number:
-                continue
-            if digits and digits not in {normalize_phone(part) for key in ("phone", "additionalPhone")
-                                         for part in re.split(r"[,;/?|\n]+", order.get(key) or "")}:
-                continue
             delivery = order.get("delivery") or {}
             data = delivery.get("data") or {}
             method = delivery.get("code") or ""
@@ -97,7 +107,7 @@ class RetailCRMClient(Client):
                 link = tracking_url(track)
             elif track and category == "russian_post":
                 link = "https://www.pochta.ru/tracking#" + quote(str(track), safe="")
-            status = next((s.get("name") for s in values(statuses) if s.get("code") == order.get("status")), order.get("status"))
+            status = statuses.get(order.get("status"), {}).get("name", order.get("status"))
             courier = None
             cid = data.get("courierId") or delivery.get("courierId")
             if cid and category == "courier":

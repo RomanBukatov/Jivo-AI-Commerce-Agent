@@ -382,6 +382,17 @@ async def test_crm_courier_falls_back_to_first_word_and_first_listed_phone(env, 
     assert order["courier"] == {"name": "Евгений", "phone": "8 985 550-02-72"}
 
 
+async def test_crm_courier_with_full_name_in_first_name_and_phone_object(env):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "courier", "data": {"courierId": 8}}
+    ext.crm_courier = {"id": 8, "firstName": "Евгений Алексеев",
+                       "phone": {"number": "8 985 550-02-72, 8 967-066-76-83"}}
+
+    order, = await clients.retailcrm.find_orders("demo")
+
+    assert order["courier"] == {"name": "Евгений", "phone": "8 985 550-02-72"}
+
+
 @pytest.mark.parametrize(("app_timezone", "date", "time", "expected_time", "is_today"), [
     ("Europe/Moscow", "2026-12-15", {"from": "09:00", "to": "18:00"}, "09:00–18:00", True),
     ("Europe/Moscow", "2026-12-14", {"custom": "После 12:00"}, "После 12:00", False),

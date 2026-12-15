@@ -150,9 +150,8 @@ class RetailCRMClient(Client):
                 else:
                     person = next((c for c in values(couriers) if str(c.get("id")) == str(cid)), {})
                     if person:
-                        full_name = (person.get("name") or "").split()
-                        name = (person.get("firstName") or "").strip() or next(iter(full_name), None)
-                        courier = {"name": name, "phone": primary_courier_phone(person)}
+                        name = (person.get("firstName") or "").strip() or person.get("name") or ""
+                        courier = {"name": next(iter(name.split()), None), "phone": primary_courier_phone(person)}
             items = [{"name": i.get("productName") or (i.get("offer") or {}).get("name"), "quantity": i.get("quantity")}
                      for i in order.get("items", [])]
             result.append({"id": order.get("id"), "number": order.get("number"), "status": status, "items": items, "delivery_method": method,

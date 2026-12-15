@@ -1,8 +1,12 @@
 import asyncio
+import logging
 from time import monotonic
 from urllib.parse import quote
 
 from .base import Client, UpstreamError
+
+
+logger = logging.getLogger("uvicorn.error.cdek")
 
 
 def tracking_url(cdek_number):
@@ -53,13 +57,32 @@ class CDEKClient(Client):
         return bool(await self._token())
 
     async def _get(self, path, params):
+        im_number = params.get("im_number") if path == "/orders" else None
         for attempt in range(2):
             token = await self._token()
             try:
                 response = await self.request("GET", self.s.cdek_url.rstrip("/") + path,
-                                              headers={"Authorization": "Bearer " + token}, params=params)
-                return response.json()
+                                              headers={"Authorization": "Bearer " + token}, params=params,
+                                              accept_statuses=(400, 404) if im_number is not None else ())
+                try:
+                    payload = response.json()
+                except ValueError:
+                    if response.status_code not in (400, 404):
+                        raise
+                    payload = {}
+                if im_number is not None:
+                    requests = (payload.get("requests") or []) if isinstance(payload, dict) else []
+                    errors = [error.get("code") for item in requests if isinstance(item, dict)
+                              for error in item.get("errors") or [] if isinstance(error, dict)]
+                    logger.info("cdek.im_number_lookup im_number=%r http_status=%s error_codes=%s",
+                                im_number, response.status_code, errors)
+                    if response.status_code in (400, 404):
+                        return {}
+                return payload
             except UpstreamError as exc:
+                if im_number is not None:
+                    logger.warning("cdek.im_number_lookup im_number=%r http_status=%s error_codes=[]",
+                                   im_number, exc.status)
                 if exc.status != 401 or attempt:
                     raise
                 if self.token == token:

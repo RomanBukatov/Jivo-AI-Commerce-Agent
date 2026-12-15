@@ -78,6 +78,26 @@ def related_ids(product):
 
 
 class CSCartClient(Client):
+    async def get_order_shipments(self, order_number: str):
+        for path in ("shipments/", "shipments"):
+            try:
+                payload = await self._get(path, order_id=order_number)
+            except (UpstreamError, ValueError):
+                continue
+            rows = values(payload.get("shipments")) if isinstance(payload, dict) else []
+            shipments = [row for row in rows if isinstance(row, dict)
+                         and str(row.get("order_id", order_number)) == order_number
+                         and (row.get("tracking_number") or row.get("shipment_id"))]
+            if shipments:
+                return shipments
+            break
+        try:
+            order = await self._get("orders/" + quote(order_number, safe=""))
+        except (UpstreamError, ValueError):
+            return []
+        ids = order.get("shipment_ids") if isinstance(order, dict) else None
+        return [{"shipment_id": identifier} for identifier in ids if str(identifier).isdecimal()] if isinstance(ids, list) else []
+
     async def _get(self, path, **params):
         url = httpx.URL(self.s.cscart_url.rstrip("/") + "/api/" + path)
         if params:

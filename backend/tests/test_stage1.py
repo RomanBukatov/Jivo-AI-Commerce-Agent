@@ -38,6 +38,46 @@ def call(name, **args):
             "function": {"name": name, "arguments": json.dumps(args)}}]}}]}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["tracking_number", "shipment_id", "orders", "missing", "post"])
+async def test_tracking_from_cscart_in_playground(env, source):
+    api, ext, *_ = env
+    ext.crm_number = "306552"
+    ext.crm_delivery = {"code": "pochta" if source == "post" else "cdek", "data": {}}
+    track = "10364331541"
+    if source in ("tracking_number", "shipment_id", "post"):
+        ext.shipments = [{"order_id": "306552", "shipment_id": 95928,
+                          "carrier": "rus_post" if source == "post" else "sdek",
+                          "tracking_number": "" if source == "shipment_id" else track}]
+    if source == "orders":
+        ext.shipment_ids = ["95928"]
+    ext.cdek_im_number = "306552_95928"
+    ext.cdek_entity = {"number": ext.cdek_im_number, "cdek_number": track,
+                       "statuses": [{"name": "Отправлен в г. транзит", "date_time": "2026-12-15"}]}
+    await provider(api)
+    ext.llm = [call("get_order_status", order_number="306552"), reply("Заказ найден.")]
+    response = await playground(api, "306552")
+    order = response["tool_calls"][0]["result"][0]
+    lookups = [dict(req.url.params) for req in ext.requests if req.url.path == "/v2/orders"]
+    if source == "missing":
+        assert order["track_number"] is None and order["tracking"] == {}
+        assert not any("sent" in key or "handed" in key for key in order)
+        assert lookups == [{"im_number": "306552"}, {"im_number": "7"}]
+        llm_request = next(req for req in reversed(ext.requests) if req.url.path.endswith("/chat/completions"))
+        system = json.loads(llm_request.content)["messages"][0]["content"]
+        assert "Сейчас не удалось автоматически получить трек-номер" in system
+    elif source == "post":
+        assert order["tracking_url"] == f"https://www.pochta.ru/tracking#{track}"
+        assert not lookups
+    else:
+        assert order["track_number"] == track
+        assert order["tracking_url"] == f"https://www.cdek.ru/ru/tracking?order_id={track}"
+        assert order["cdek_tracking"]["status"] == "Отправлен в г. транзит"
+        assert order["tracking_url"] in response["reply"]
+        assert lookups == ([{"cdek_number": track}] if source == "tracking_number"
+                           else [{"im_number": "306552_95928"}])
+
+
 class External:
     def __init__(self):
         self.sent = []
@@ -49,6 +89,9 @@ class External:
         self.crm_delivery = {"code": "cdek", "address": {"city": "Москва"}, "data": {"trackNumber": "test-track", "courierId": 8}}
         self.cdek_im_number = None
         self.cdek_entity = None
+        self.crm_number = "demo"
+        self.shipments = None
+        self.shipment_ids = None
         self.crm_phone = "0000000000"
         self.crm_delivery_name = "Партнёрская доставка"
         self.invite_failures = 0
@@ -73,8 +116,17 @@ class External:
             data = {"products": [PRODUCT, {**PRODUCT, "product_id": "8"}]}
         elif path == "/api/products/7":
             data = PRODUCT
+        elif path in ("/api/shipments/", "/api/shipments"):
+            if self.shipments is None:
+                return httpx.Response(403)
+            assert req.url.params["order_id"] == self.crm_number
+            data = {"shipments": self.shipments}
+        elif path == f"/api/orders/{self.crm_number}":
+            if self.shipment_ids is None:
+                return httpx.Response(403)
+            data = {"shipment_ids": self.shipment_ids}
         elif path == "/api/v5/orders":
-            data = {"orders": [{"id": 7, "number": "demo", "status": "ready", "phone": self.crm_phone, "items": [{"quantity": 2, "productName": "Образец"}],
+            data = {"orders": [{"id": 7, "number": self.crm_number, "status": "ready", "phone": self.crm_phone, "items": [{"quantity": 2, "productName": "Образец"}],
                     "totalSumm": 240, "delivery": self.crm_delivery}]}
         elif path.endswith("/reference/delivery-types"):
             data = {"deliveryTypes": {"custom": {"code": "custom", "name": self.crm_delivery_name}}}

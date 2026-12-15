@@ -3,17 +3,18 @@ import json
 import logging
 from datetime import timedelta
 from time import monotonic
+from urllib.parse import quote
 
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
 
 from .. import schemas
 from ..clients.base import UpstreamError
-from ..clients.cdek import CDEKClient
+from ..clients.cdek import CDEKClient, tracking_url
 from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
-from ..config import CHAT_GUIDANCE, CONSULTATION_RULES
+from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
 from ..models import Conversation, Message, Provider, Settings, now
 from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
@@ -41,8 +42,8 @@ TOOL_GUIDANCE = (
     "сообщи, что по карточке подлинность подтвердить нельзя. Отсутствие подтверждения подлинности само по себе "
     "не повод для вызова transfer_to_operator, когда можно сообщить подтверждённое наличие. "
     "При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
-    "Называй инструкцией только содержимое поля instruction. Если оно пустое, скажи, что инструкция недоступна. "
-    "Поле description содержит описание карточки товара. "
+    f"{PRODUCT_REPLY_GUIDANCE} "
+    f"{TRACKING_REPLY_GUIDANCE} "
     "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
     "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
     "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
@@ -70,13 +71,28 @@ async def execute(clients, name, args, settings):
         orders = await clients.retailcrm.find_orders(**args, site=settings.retailcrm_site)
         for order in orders:
             internal_id = order.pop("id", None)
-            if order["delivery_category"] == "cdek":
+            category = order["delivery_category"]
+            shipments = []
+            if category in ("cdek", "russian_post") and not order["track_number"]:
+                shipments = await clients.cscart.get_order_shipments(str(order["number"]))
+                carriers = {"cdek", "sdek"} if category == "cdek" else {"rus_post", "russian_post", "russian-post", "pochta", "post"}
+                shipments = [row for row in shipments
+                             if not row.get("carrier") or str(row["carrier"]).strip().casefold() in carriers]
+                for row in shipments:
+                    track = str(row.get("tracking_number") or "").strip()
+                    if track:
+                        url = tracking_url(track) if category == "cdek" else "https://www.pochta.ru/tracking#" + quote(track, safe="")
+                        order.update(track_number=track, tracking_url=url)
+                        break
+            if category == "cdek":
                 try:
                     if order["track_number"]:
                         tracking = await clients.cdek.get_order_tracking(str(order["track_number"]))
                     else:
                         tracking = {}
-                        identifiers = dict.fromkeys(str(value) for value in (order["number"], internal_id) if value is not None)
+                        candidates = [f"{order['number']}_{row['shipment_id']}" for row in shipments if row.get("shipment_id")]
+                        candidates.extend(str(value) for value in (order["number"], internal_id) if value is not None)
+                        identifiers = dict.fromkeys(candidates)
                         for im_number in identifiers:
                             tracking = await clients.cdek.get_order_by_im_number(im_number)
                             if tracking:

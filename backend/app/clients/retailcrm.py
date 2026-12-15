@@ -1,5 +1,7 @@
 import re
+from datetime import datetime
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from .base import Client, UpstreamError, values
 from .cdek import tracking_url
@@ -45,7 +47,27 @@ def normalize_phone(value):
     return digits
 
 
+def primary_courier_phone(person):
+    phones = person.get("phones") or []
+    if isinstance(phones, str):
+        phones = [phones]
+    for value in (person.get("phone"), *values(phones)):
+        if isinstance(value, dict):
+            value = value.get("number") or value.get("phone")
+        first = re.split(r"[,;/|?\r\n]|\bи\b", value or "", maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        if first:
+            if len(normalize_phone(first)) > 11:
+                number = re.match(r"\+?\(?\d(?:[\s().-]*\d){10}\)?", first)
+                return number.group() if number else None
+            return first
+    return None
+
+
 class RetailCRMClient(Client):
+    def __init__(self, http, settings, app_timezone="Europe/Moscow"):
+        super().__init__(http, settings)
+        self.timezone = ZoneInfo(app_timezone)
+
     async def _get(self, path, params=None):
         response = await self.request("GET", self.s.retailcrm_url.rstrip("/") + "/api/v5/" + path,
                                       headers={"X-API-KEY": self.s.retailcrm_api_key}, params=params)
@@ -99,9 +121,14 @@ class RetailCRMClient(Client):
             types = {item["code"]: item for item in values(await self.reference("delivery-types"))}
         except (UpstreamError, KeyError):
             types = {}
+        today = datetime.now(self.timezone).date().isoformat()
         result = []
         for order in orders:
             delivery = order.get("delivery") or {}
+            delivery_date = delivery.get("date") or None
+            time = delivery.get("time") or {}
+            start, end = time.get("from"), time.get("to")
+            delivery_time = f"{start}–{end}" if start and end else time.get("custom") or start or end or None
             data = delivery.get("data") or {}
             method = delivery.get("code") or ""
             reference = types.get(method, {})
@@ -122,12 +149,15 @@ class RetailCRMClient(Client):
                     pass
                 else:
                     person = next((c for c in values(couriers) if str(c.get("id")) == str(cid)), {})
-                    courier = {"name": person.get("name") or " ".join(filter(None, (person.get("firstName"), person.get("lastName")))),
-                               "phone": person.get("phone")}
+                    if person:
+                        full_name = (person.get("name") or "").split()
+                        name = (person.get("firstName") or "").strip() or next(iter(full_name), None)
+                        courier = {"name": name, "phone": primary_courier_phone(person)}
             items = [{"name": i.get("productName") or (i.get("offer") or {}).get("name"), "quantity": i.get("quantity")}
                      for i in order.get("items", [])]
             result.append({"id": order.get("id"), "number": order.get("number"), "status": status, "items": items, "delivery_method": method,
                            "delivery_type": kind, "delivery_category": category, "total": order.get("totalSumm"),
+                           "delivery_date": delivery_date, "delivery_time": delivery_time, "is_delivery_today": delivery_date == today,
                            "city": (delivery.get("address") or {}).get("city") if category in {"cdek", "russian_post"} else None,
                            "courier": courier, "track_number": track if link else None, "tracking_url": link})
         return result

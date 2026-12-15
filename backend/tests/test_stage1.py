@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
 
 import httpx
@@ -10,7 +10,8 @@ from sqlalchemy import select, text
 
 from backend.app.clients.base import UpstreamError
 from backend.app.clients.cscart import CSCartClient
-from backend.app.config import Config
+from backend.app.clients import retailcrm
+from backend.app.config import COURIER_DELIVERY_GUIDANCE, Config
 from backend.app.database import Database
 from backend.app.main import create_app
 from backend.app.models import Conversation, Message, Settings, SystemLog, now
@@ -92,6 +93,7 @@ class External:
         self.crm_number = "demo"
         self.crm_orders = None
         self.crm_statuses = {"ready": {"code": "ready", "name": "Готов"}}
+        self.crm_courier = {"id": 8, "firstName": "Курьер", "phone": "0000000000"}
         self.shipments = None
         self.shipment_ids = None
         self.crm_phone = "0000000000"
@@ -137,7 +139,7 @@ class External:
         elif path.endswith("/reference/statuses"):
             data = {"statuses": self.crm_statuses}
         elif path.endswith("/reference/couriers"):
-            data = {"couriers": [{"id": 8, "firstName": "Курьер", "phone": "0000000000"}]}
+            data = {"couriers": [self.crm_courier]}
         elif path.endswith("/oauth/token"):
             data = {"access_token": token_urlsafe(), "expires_in": 3600}
         elif path == "/v2/orders":
@@ -350,6 +352,69 @@ async def test_crm_filters_reference_and_courier(env):
     assert rows[0]["items"][0]["quantity"] == 2
     assert await clients.retailcrm.find_orders("another") == []
     assert len([r for r in ext.requests if r.url.path.endswith("/statuses")]) == 1
+
+
+@pytest.mark.parametrize("separator", [", ", ";", "/", "|", "?", "\n", " и ", " ", ""])
+async def test_crm_courier_only_exposes_first_name_and_phone(env, separator):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "courier", "data": {"courierId": 8}}
+    ext.crm_courier = {"id": 8, "name": "Евгений Алексеев Иванович", "firstName": "Евгений",
+                       "lastName": "Алексеев", "patronymic": "Иванович",
+                       "phone": f"8 985 550-02-72{separator}8 967-066-76-83"}
+
+    order, = await clients.retailcrm.find_orders("demo")
+
+    assert order["courier"] == {"name": "Евгений", "phone": "8 985 550-02-72"}
+
+
+@pytest.mark.parametrize(("phone", "phones"), [
+    ("", ["8 985 550-02-72", "8 967-066-76-83"]),
+    ("8 985 550-02-72", [{"number": "8 967-066-76-83"}]),
+])
+async def test_crm_courier_falls_back_to_first_word_and_first_listed_phone(env, phone, phones):
+    _, ext, clients, _ = env
+    ext.crm_delivery = {"code": "courier", "data": {"courierId": 8}}
+    ext.crm_courier = {"id": 8, "name": "  Евгений   Алексеев", "firstName": " ",
+                       "phone": phone, "phones": phones}
+
+    order, = await clients.retailcrm.find_orders("demo")
+
+    assert order["courier"] == {"name": "Евгений", "phone": "8 985 550-02-72"}
+
+
+@pytest.mark.parametrize(("app_timezone", "date", "time", "expected_time", "is_today"), [
+    ("Europe/Moscow", "2026-12-15", {"from": "09:00", "to": "18:00"}, "09:00–18:00", True),
+    ("Europe/Moscow", "2026-12-14", {"custom": "После 12:00"}, "После 12:00", False),
+    ("Europe/Moscow", None, {}, None, False),
+    ("UTC", "2026-12-15", {}, None, False),
+])
+async def test_crm_delivery_schedule_uses_app_timezone(env, monkeypatch, app_timezone, date, time, expected_time, is_today):
+    _, ext, clients, app = env
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 12, 14, 22, 30, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(retailcrm, "datetime", FixedDateTime)
+    app.state.config.app_timezone = app_timezone
+    ext.crm_delivery = {"code": "courier", "date": date, "time": time}
+    crm = integrations(app, clients.retailcrm.s).retailcrm
+
+    order, = await crm.find_orders("demo")
+
+    assert (order["delivery_date"], order["delivery_time"], order["is_delivery_today"]) == (date, expected_time, is_today)
+
+
+async def test_courier_guidance_applies_to_default_and_custom_prompts(env):
+    api, ext, *_ = env
+    assert COURIER_DELIVERY_GUIDANCE in (await api.get(API + "/settings/default-prompt")).json()["text"]
+    await api.put(API + "/settings", json={"system_prompt": "Тестовый промпт магазина."})
+    await provider(api)
+    ext.llm = [reply("Проверка.")]
+    await playground(api, "Когда будет доставка?")
+    request = next(req for req in ext.requests if req.url.path.endswith("/chat/completions"))
+    assert COURIER_DELIVERY_GUIDANCE in json.loads(request.content)["messages"][0]["content"]
 
 
 async def test_crm_self_delivery_and_custom_reference(env):

@@ -14,7 +14,10 @@ from ..clients.cdek import CDEKClient, tracking_url
 from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
-from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, ORDER_GUIDANCE, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
+from ..config import (
+    CHAT_GUIDANCE, CONSULTATION_RULES, COURIER_DELIVERY_GUIDANCE, ORDER_GUIDANCE,
+    PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE,
+)
 from ..models import Conversation, Message, Provider, Settings, now
 from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
@@ -45,6 +48,7 @@ TOOL_GUIDANCE = (
     f"{PRODUCT_REPLY_GUIDANCE} "
     f"{TRACKING_REPLY_GUIDANCE} "
     f"{ORDER_GUIDANCE} "
+    f"{COURIER_DELIVERY_GUIDANCE} "
     "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
     "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
     "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
@@ -52,17 +56,18 @@ TOOL_GUIDANCE = (
 
 
 class Integrations:
-    def __init__(self, http, settings):
+    def __init__(self, http, settings, app_timezone):
         self.cscart = CSCartClient(http, settings)
-        self.retailcrm = RetailCRMClient(http, settings)
+        self.retailcrm = RetailCRMClient(http, settings, app_timezone)
         self.cdek = CDEKClient(http, settings)
         self.jivo = JivoClient(http, settings)
 
 
 def integrations(app, settings):
-    key = tuple(getattr(settings, c.name) for c in Settings.__table__.columns)
+    app_timezone = app.state.config.app_timezone
+    key = (app_timezone, *(getattr(settings, c.name) for c in Settings.__table__.columns))
     if getattr(app.state, "integration_key", None) != key:
-        app.state.integrations = Integrations(app.state.http, settings)
+        app.state.integrations = Integrations(app.state.http, settings, app_timezone)
         app.state.integration_key = key
     return app.state.integrations
 

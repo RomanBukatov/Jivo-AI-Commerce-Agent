@@ -14,7 +14,7 @@ from ..clients.cdek import CDEKClient, tracking_url
 from ..clients.cscart import CSCartClient
 from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
-from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, PHONE_ORDER_GUIDANCE, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
+from ..config import CHAT_GUIDANCE, CONSULTATION_RULES, ORDER_GUIDANCE, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE
 from ..models import Conversation, Message, Provider, Settings, now
 from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
 from .llm_router import LLMRouter, ProvidersUnavailable
@@ -27,7 +27,7 @@ TOOLS = {
     "search_catalog": (schemas.Catalog, "Передай короткое название или артикул, 1–2 слова: Барс капли, Апоквел 5.4. Когда у бренда несколько форм, добавь нужную форму. При пустом результате повтори поиск по одному главному слову названия до ответа или передачи оператору."),
     "get_product_instruction": (schemas.Product, "Описание, инструкция и состав из карточки. Для вызова сначала получи id из search_catalog."),
     "find_product_analogs": (schemas.Product, "Товары в наличии с основанием подбора match_basis. Сначала дождись результата search_catalog и используй фактический id подходящего товара. same_product_variant — другая фасовка или дозировка. category, indication и related не подтверждают взаимозаменяемость."),
-    "get_order_status": (schemas.Order, "Найти заказ по номеру или телефону. Называй способ доставки как в delivery_type. Для Самовывоза не упоминай курьера. Для СДЭК сообщи статус из cdek_tracking и tracking_url, если они есть."),
+    "get_order_status": (schemas.Order, "Найти заказ по номеру, телефону или email. Называй способ доставки как в delivery_type. Для Самовывоза не упоминай курьера. Для СДЭК сообщи статус из cdek_tracking и tracking_url, если они есть."),
     "track_cdek": (schemas.Track, "Статус отправления СДЭК по трек-номеру."),
     "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных."),
 }
@@ -44,6 +44,7 @@ TOOL_GUIDANCE = (
     "При неверном id повтори вызов с id из каталога. Если есть цены или инструкция, сообщи их. "
     f"{PRODUCT_REPLY_GUIDANCE} "
     f"{TRACKING_REPLY_GUIDANCE} "
+    f"{ORDER_GUIDANCE} "
     "После find_product_analogs называй аналогами по действующему веществу только группу same_active_ingredient. "
     "Если она пуста, скажи, что каталог не подтвердил аналогов по действующему веществу. "
     "Варианты того же препарата и другие товары обозначай отдельно. Другие товары не предлагай как замену."
@@ -132,8 +133,10 @@ async def run_tool(clients, call, settings):
         if not isinstance(exc, (ValueError, KeyError, TypeError, ValidationError, UpstreamError)):
             logger.warning("Tool %s failed: %s", name, type(exc).__name__)
         result = {"error": "tool_unavailable_or_invalid_arguments"}
-    if name == "get_order_status" and isinstance(args, dict) and args.get("phone"):
-        args["phone"] = "[скрыт]"
+    if name == "get_order_status" and isinstance(args, dict):
+        for field in ("phone", "email"):
+            if args.get(field):
+                args[field] = "[скрыт]"
     return {"name": name, "arguments": args, "result": result}
 
 
@@ -208,8 +211,6 @@ async def generate_reply(app, db, conv, users, settings):
         system += f"\n\n{CONSULTATION_RULES}"
     if CHAT_GUIDANCE not in settings.system_prompt:
         system += f"\n\n{CHAT_GUIDANCE}"
-    if PHONE_ORDER_GUIDANCE not in settings.system_prompt:
-        system += f"\n\n{PHONE_ORDER_GUIDANCE}"
     faq = settings.knowledge_base.strip()
     if faq:
         system += ("\n\nБаза знаний магазина. По общим условиям можно отвечать прямо из этой базы. "

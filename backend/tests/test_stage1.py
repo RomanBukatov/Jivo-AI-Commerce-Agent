@@ -402,6 +402,38 @@ async def test_crm_phone_lookup_prefers_active_or_latest_order(env, has_active, 
     assert [order["number"] for order in orders] == [expected]
 
 
+@pytest.mark.parametrize(("has_active", "expected"), [(True, ["active-order", "active-customer"]), (False, ["latest"])])
+async def test_crm_email_lookup_prefers_active_or_latest_without_personal_data(env, has_active, expected):
+    _, ext, clients, _ = env
+    settings = clients.retailcrm.s
+    settings.retailcrm_site = "fixture"
+    email = "buyer@example.invalid"
+    private = {
+        "phone": "+7 999 000 11 22",
+        "delivery": {"code": "courier", "address": {"address": "PRIVATE HOME"}},
+    }
+    ext.crm_orders = [
+        {**private, "number": "older", "createdAt": "2026-01-01", "status": "complete", "email": email},
+        {**private, "number": "latest", "createdAt": "2026-02-01", "status": "complete", "email": email},
+        {**private, "number": "other", "createdAt": "2026-03-01", "status": "ready", "email": "other@example.invalid"},
+    ]
+    if has_active:
+        ext.crm_orders.extend([
+            {**private, "number": "active-order", "status": "ready", "email": " Buyer@Example.Invalid "},
+            {**private, "number": "active-customer", "status": "ready", "email": "other@example.invalid",
+             "customer": {"email": email}},
+        ])
+    tool_call = call("get_order_status", email=" BUYER@example.invalid ")["choices"][0]["message"]["tool_calls"][0]
+    trace = await agent_service.run_tool(clients, tool_call, settings)
+    assert trace["arguments"] == {"email": "[скрыт]"}
+    assert [row["number"] for row in trace["result"]] == expected
+    assert all(value not in str(trace["result"]).lower()
+               for value in (email, "other@example.invalid", private["phone"], "private home"))
+    request = next(req for req in ext.requests if req.url.path == "/api/v5/orders")
+    assert request.url.params["filter[email]"] == email
+    assert request.url.params["filter[sites][]"] == "fixture"
+
+
 async def test_cdek_list_uses_latest_active_invoice(env):
     _, ext, clients, _ = env
     ext.cdek_im_number = "demo"

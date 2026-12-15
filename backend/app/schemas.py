@@ -88,6 +88,7 @@ class Product(Schema):
 class Order(Schema):
     order_number: Text | None = None
     phone: Text | None = None
+    email: Text | None = None
 
 
 class Track(Schema):

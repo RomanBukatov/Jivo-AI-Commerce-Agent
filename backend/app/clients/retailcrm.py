@@ -62,30 +62,35 @@ class RetailCRMClient(Client):
         await self._get("reference/statuses")
         return True
 
-    async def find_orders(self, order_number=None, phone=None, site=None):
+    async def find_orders(self, order_number=None, phone=None, site=None, email: str | None = None):
         digits = normalize_phone(phone)
-        if not order_number and not digits:
+        email = email.strip().lower() if email and not order_number else ""
+        if not order_number and not digits and not email:
             return []
         params = {"limit": 20}
         if order_number:
             params["filter[numbers][]"] = order_number
         if digits:
             params["filter[customer]"] = digits
+        if email:
+            params["filter[email]"] = email
         if site:
             params["filter[sites][]"] = site
         payload = await self._get("orders", params)
         orders = payload["orders"]
-        phone_lookup = bool(digits and not order_number)
-        if phone_lookup:
+        contact_lookup = not order_number and (digits or email)
+        if contact_lookup:
             page_count = (payload.get("pagination") or {}).get("totalPageCount", 1)
             for page in range(2, page_count + 1):
                 orders.extend((await self._get("orders", {**params, "page": page}))["orders"])
         orders = [order for order in orders
                   if (not order_number or str(order.get("number")) == order_number)
+                  and (not email or email in {(value or "").strip().lower() for value in
+                                              (order.get("email"), (order.get("customer") or {}).get("email"))})
                   and (not digits or digits in {normalize_phone(part) for key in ("phone", "additionalPhone")
                                                 for part in re.split(r"[,;/?|\n]+", order.get(key) or "")})]
         statuses = {status["code"]: status for status in values(await self.reference("statuses"))}
-        if phone_lookup and orders:
+        if contact_lookup and orders:
             closed = {"complete", "cancel"}
             active = [order for order in orders if order.get("status") not in closed
                       and statuses.get(order.get("status"), {}).get("group") not in closed]

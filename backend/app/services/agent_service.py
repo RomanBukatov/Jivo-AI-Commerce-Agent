@@ -16,7 +16,7 @@ from ..clients.jivo import JivoClient
 from ..clients.retailcrm import RetailCRMClient
 from ..config import (
     CHAT_GUIDANCE, CONSULTATION_RULES, COURIER_DELIVERY_GUIDANCE, ORDER_GUIDANCE,
-    PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE,
+    OFFER_GUIDANCE, OFFER_REPLY, PRODUCT_REPLY_GUIDANCE, TRACKING_REPLY_GUIDANCE,
 )
 from ..models import Conversation, Message, Provider, Settings, now
 from .chat_text import HANDOFF_MESSAGE, REPLY_LIMIT_MESSAGE, REPLY_LIMIT_NO_HANDOFF_MESSAGE, sanitize_chat_text
@@ -32,7 +32,8 @@ TOOLS = {
     "find_product_analogs": (schemas.Product, "Товары в наличии с основанием подбора match_basis. Сначала дождись результата search_catalog и используй фактический id подходящего товара. same_product_variant — другая фасовка или дозировка. category, indication и related не подтверждают взаимозаменяемость."),
     "get_order_status": (schemas.Order, "Найти заказ по номеру, телефону или email. Называй способ доставки как в delivery_type. Для Самовывоза не упоминай курьера. Для СДЭК сообщи статус из cdek_tracking и tracking_url, если они есть."),
     "track_cdek": (schemas.Track, "Статус отправления СДЭК по трек-номеру."),
-    "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных."),
+    "reply_to_offer": (schemas.Schema, "Ответить на спам или предложение магазину готовым текстом без оператора."),
+    "transfer_to_operator": (schemas.Transfer, "Передать обращение оператору при жалобе, просьбе клиента или нехватке данных. Для рекламы и предложений магазину используй reply_to_offer."),
 }
 
 TOOL_GUIDANCE = (
@@ -212,6 +213,8 @@ async def generate_reply(app, db, conv, users, settings):
     text = ""
     router = LLMRouter(app.state.http, db)
     system = f"{settings.system_prompt}\n\n{TOOL_GUIDANCE}"
+    if OFFER_GUIDANCE not in settings.system_prompt:
+        system += f"\n\n{OFFER_GUIDANCE}"
     if CONSULTATION_RULES not in settings.system_prompt:
         system += f"\n\n{CONSULTATION_RULES}"
     if CHAT_GUIDANCE not in settings.system_prompt:
@@ -229,7 +232,12 @@ async def generate_reply(app, db, conv, users, settings):
         except ProvidersUnavailable:
             break
         provider, model = turn.provider, turn.model
+        if any(call["function"]["name"] == "reply_to_offer" for call in turn.calls):
+            trace.append({"name": "reply_to_offer", "arguments": {}, "result": {"transferred": False}})
+            return OFFER_REPLY, provider, model, trace, False
         if not turn.calls:
+            if turn.text.strip() == OFFER_REPLY:
+                return OFFER_REPLY, provider, model, trace, False
             if faq or catalog_returned_no_products(trace) or any(t["result"] and "error" not in t["result"] for t in trace):
                 text = sanitize_chat_text(include_cdek_status(turn.text, trace))
             break
@@ -273,6 +281,7 @@ async def handle_user_message(app, db, user, batch=None):
     limit = settings.max_bot_replies_per_session
     reply_count = await db.scalar(select(func.count(Message.id)).where(
         Message.conversation_id == conv.id, Message.role == "assistant", Message.delivery_status == "delivered",
+        Message.content != OFFER_REPLY,
     )) if limit else 0
     if limit and reply_count >= limit:
         escalated = settings.escalation_enabled

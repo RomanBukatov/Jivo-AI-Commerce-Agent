@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from backend.app.clients.base import UpstreamError
 from backend.app.clients.cscart import CSCartClient
 from backend.app.clients import retailcrm
-from backend.app.config import COURIER_DELIVERY_GUIDANCE, Config
+from backend.app.config import COURIER_DELIVERY_GUIDANCE, OFFER_GUIDANCE, OFFER_REPLY, Config
 from backend.app.database import Database
 from backend.app.main import create_app
 from backend.app.models import Conversation, Message, Settings, SystemLog, now
@@ -621,6 +621,34 @@ async def wait_until(check):
     async with asyncio.timeout(5):
         while not check():
             await asyncio.sleep(.01)
+
+
+async def test_jivo_offer_and_reminder_use_fixed_reply_without_inviting_agent(env):
+    api, ext, _, app = env
+    await provider(api)
+    await api.patch(API + "/settings", json={"system_prompt": "Помоги покупателю.", "max_bot_replies_per_session": 1})
+    combined = call("transfer_to_operator", reason="Просит менеджера")
+    combined["choices"][0]["message"]["tool_calls"].extend(call("reply_to_offer")["choices"][0]["message"]["tool_calls"])
+    ext.llm = [combined, call("reply_to_offer")]
+    url = "/webhooks/jivo/" + app.state.config.jivo_webhook_token.get_secret_value()
+    for index, message in enumerate(["Предлагаем продвижение сайта, соедините с менеджером", "Напоминаю о себе"], 1):
+        payload = event("CLIENT_MESSAGE", str(index))
+        payload["message"]["text"] = message
+        assert (await api.post(url, json=payload)).status_code == 200
+        await wait_until(lambda: len(ext.sent) >= index and not app.state.background_tasks)
+    assert [item["event"] for item in ext.sent] == ["BOT_MESSAGE", "BOT_MESSAGE"]
+    assert all(item["message"]["text"] == OFFER_REPLY for item in ext.sent)
+    request = next(req for req in ext.requests if req.url.path.endswith("/chat/completions"))
+    assert OFFER_GUIDANCE in json.loads(request.content)["messages"][0]["content"]
+
+
+async def test_direct_offer_reply_without_knowledge_base(env):
+    api, ext, *_ = env
+    await provider(api)
+    ext.llm = [reply(OFFER_REPLY)]
+    result = await playground(api, "Куда отправить коммерческое предложение?")
+    assert result["reply"] == OFFER_REPLY and result["status"] == "active"
+    assert result["tool_calls"] == []
 
 
 async def test_webhook_duplicates_and_transfer(env):
